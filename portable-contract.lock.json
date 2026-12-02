@@ -75,11 +75,11 @@
     },
     {
       "path": "pyproject.toml",
-      "sha256": "bb0a09305e8c97a17517e4c553186878255eab3e82fbf43c831d3a187c5f6340"
+      "sha256": "fa37238b70027af1902f2a4149cef84e38c98b54ce744d2ee25c6d061ce6e401"
     },
     {
       "path": "src/video_knowledge_pipeline/__init__.py",
-      "sha256": "6d8b968a665c91236b4411b2d51031ea745413aae3446ff8eedca37f819c9206"
+      "sha256": "546fcd0be20adf9dab911a2b74d199110179eb23f15562f0d314f2b9379d2e35"
     }
   ],
   "boundaries": {
