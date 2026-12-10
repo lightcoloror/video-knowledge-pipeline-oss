@@ -187,9 +187,104 @@ from .visual_structure import run_visual_structure_plan as run_visual_structure_
 from .visual_ab_benchmark import build_visual_ab_benchmark_plan as build_visual_ab_benchmark_plan_impl
 
 
+from .final_grounded_summary import (
+    _build_summary_messages,
+    build_grounded_evidence_packet,
+    prepare_grounded_summary_handoff as prepare_grounded_summary_handoff_impl,
+    run_final_grounded_summary as run_final_grounded_summary_impl,
+    submit_grounded_summary as submit_grounded_summary_impl,
+)
 from .ocr_route import run_ocr_route as run_ocr_route_impl
 
 from .adaptive_asr_route import build_adaptive_asr_route as build_adaptive_asr_route_impl
+
+try:
+    from mcp.server.fastmcp import Context
+except ImportError:  # pragma: no cover - depends on optional extra.
+    Context = Any  # type: ignore[assignment,misc]
+
+
+async def _synthesize_grounded_summary_via_sampling_impl(
+    bundle_dir: str,
+    *,
+    ctx: Any = None,
+    agent_name: str = "mcp_host_agent",
+    model_id: str = "host_sampling",
+    max_tokens: int = 4096,
+    write: bool = True,
+) -> dict[str, Any]:
+    """Attempt 1-call MCP sampling (`sampling/createMessage`) with clean fallback to two-step handoff."""
+    handoff = prepare_grounded_summary_handoff_impl(bundle_dir, write=write)
+    session = getattr(ctx, "session", None)
+    create_message = getattr(session, "create_message", None)
+    if not callable(create_message):
+        return {
+            **handoff,
+            "sampling_attempted": False,
+            "sampling_used": False,
+            "next_action": "read_evidence_packet_and_call_submit_grounded_summary",
+        }
+
+    messages = _build_summary_messages(build_grounded_evidence_packet(bundle_dir))
+    sys_prompt = str(messages[0]["content"]).strip() if messages else ""
+    user_payload = str(messages[1]["content"]).strip() if len(messages) > 1 else ""
+    if user_payload.endswith("/no_think"):
+        user_payload = user_payload[: -len("/no_think")].rstrip()
+
+    try:
+        try:
+            from mcp.types import SamplingMessage, TextContent
+
+            sampling_messages = [
+                SamplingMessage(role="user", content=TextContent(type="text", text=user_payload))
+            ]
+        except ImportError:
+            sampling_messages = [
+                {"role": "user", "content": {"type": "text", "text": user_payload}}
+            ]
+
+        raw_res = await create_message(
+            messages=sampling_messages,
+            system_prompt=sys_prompt,
+            max_tokens=int(max_tokens),
+            temperature=0.15,
+        )
+        content_obj = getattr(raw_res, "content", None)
+        if content_obj is None and isinstance(raw_res, dict):
+            content_obj = raw_res.get("content")
+        if isinstance(content_obj, str):
+            synthesized_md = content_obj
+        elif isinstance(content_obj, dict):
+            synthesized_md = str(content_obj.get("text") or "")
+        else:
+            synthesized_md = str(getattr(content_obj, "text", "") or "")
+
+        actual_model = str(
+            getattr(raw_res, "model", None)
+            or (raw_res.get("model") if isinstance(raw_res, dict) else None)
+            or model_id
+        ).strip() or model_id
+
+        submitted = submit_grounded_summary_impl(
+            bundle_dir,
+            markdown_text=synthesized_md,
+            handoff_id=handoff["handoff_id"],
+            agent_name=agent_name,
+            model_id=actual_model,
+            write=write,
+        )
+        submitted["sampling_attempted"] = True
+        submitted["sampling_used"] = True
+        return submitted
+    except Exception as exc:
+        return {
+            **handoff,
+            "sampling_attempted": True,
+            "sampling_used": False,
+            "sampling_fallback_reason": str(exc),
+            "next_action": "read_evidence_packet_and_call_submit_grounded_summary",
+        }
+
 
 def main() -> None:
     try:
@@ -1099,11 +1194,13 @@ def main() -> None:
         timeout_seconds: int = 1800, allow_cpu: bool = False, write: bool = True,
         recover_failed_windows: bool = True, recovery_window_seconds: int = 60,
         recovery_max_windows: int = 24,
+        language: str = "auto", secondary_language: str = "auto",
     ) -> dict[str, Any]:
         from .dual_asr_workflow import run_dual_asr_workflow
         return run_dual_asr_workflow(bundle_dir, media_path=media_path or None,
             primary_transcript=primary_transcript or None, secondary_transcript=secondary_transcript or None,
             mode=mode, secondary_preset=secondary_preset, execute=execute,
+            language=language, secondary_language=secondary_language,
             speech_activity_json=speech_activity_json or None, diarization_json=diarization_json or None,
             max_windows=max_windows, timeout_seconds=timeout_seconds, allow_cpu=allow_cpu, write=write,
             recover_failed_windows=recover_failed_windows, recovery_window_seconds=recovery_window_seconds,
@@ -3682,6 +3779,130 @@ def main() -> None:
     @server.tool()
     def build_smart_summary_input_pack(bundle_dir: str, title: str = "", write: bool = True, max_visual_items: int = 80) -> dict[str, Any]:
         return build_smart_summary_input_pack_impl(bundle_dir, title=title, write=write, max_visual_items=max_visual_items)
+
+    @server.tool()
+    def prepare_grounded_summary_handoff_tool(bundle_dir: str, write: bool = True) -> dict[str, Any]:
+        return prepare_grounded_summary_handoff_impl(bundle_dir, write=write)
+
+    @server.tool()
+    def prepare_grounded_summary_handoff(bundle_dir: str, write: bool = True) -> dict[str, Any]:
+        return prepare_grounded_summary_handoff_impl(bundle_dir, write=write)
+
+    @server.tool()
+    def submit_grounded_summary_tool(
+        bundle_dir: str,
+        input_md: str = "",
+        markdown_text: str = "",
+        handoff_id: str = "",
+        agent_name: str = "host_agent",
+        model_id: str = "unknown",
+        write: bool = True,
+    ) -> dict[str, Any]:
+        return submit_grounded_summary_impl(
+            bundle_dir,
+            input_md_path=input_md or None,
+            markdown_text=markdown_text if markdown_text else None,
+            handoff_id=handoff_id,
+            agent_name=agent_name,
+            model_id=model_id,
+            write=write,
+        )
+
+    @server.tool()
+    def submit_grounded_summary(
+        bundle_dir: str,
+        input_md: str = "",
+        markdown_text: str = "",
+        handoff_id: str = "",
+        agent_name: str = "host_agent",
+        model_id: str = "unknown",
+        write: bool = True,
+    ) -> dict[str, Any]:
+        return submit_grounded_summary_impl(
+            bundle_dir,
+            input_md_path=input_md or None,
+            markdown_text=markdown_text if markdown_text else None,
+            handoff_id=handoff_id,
+            agent_name=agent_name,
+            model_id=model_id,
+            write=write,
+        )
+
+    @server.tool()
+    def run_final_grounded_summary_tool(
+        bundle_dir: str,
+        execute_llm: bool = True,
+        allow_remote_llm: bool = False,
+        provider_config: dict[str, Any] | None = None,
+        max_tokens: int = 4096,
+        summary_mode: str = "local-llm",
+        write: bool = True,
+    ) -> dict[str, Any]:
+        return run_final_grounded_summary_impl(
+            bundle_dir,
+            execute_llm=execute_llm,
+            allow_remote_llm=allow_remote_llm,
+            provider_config=provider_config,
+            max_tokens=max_tokens,
+            summary_mode=summary_mode,
+            write=write,
+        )
+
+    @server.tool()
+    def run_final_grounded_summary(
+        bundle_dir: str,
+        execute_llm: bool = True,
+        allow_remote_llm: bool = False,
+        provider_config: dict[str, Any] | None = None,
+        max_tokens: int = 4096,
+        summary_mode: str = "local-llm",
+        write: bool = True,
+    ) -> dict[str, Any]:
+        return run_final_grounded_summary_impl(
+            bundle_dir,
+            execute_llm=execute_llm,
+            allow_remote_llm=allow_remote_llm,
+            provider_config=provider_config,
+            max_tokens=max_tokens,
+            summary_mode=summary_mode,
+            write=write,
+        )
+
+    @server.tool()
+    async def synthesize_grounded_summary_via_host_agent_tool(
+        bundle_dir: str,
+        ctx: Context,
+        agent_name: str = "mcp_host_agent",
+        model_id: str = "host_sampling",
+        max_tokens: int = 4096,
+        write: bool = True,
+    ) -> dict[str, Any]:
+        return await _synthesize_grounded_summary_via_sampling_impl(
+            bundle_dir,
+            ctx=ctx,
+            agent_name=agent_name,
+            model_id=model_id,
+            max_tokens=max_tokens,
+            write=write,
+        )
+
+    @server.tool()
+    async def synthesize_grounded_summary_via_host_agent(
+        bundle_dir: str,
+        ctx: Context,
+        agent_name: str = "mcp_host_agent",
+        model_id: str = "host_sampling",
+        max_tokens: int = 4096,
+        write: bool = True,
+    ) -> dict[str, Any]:
+        return await _synthesize_grounded_summary_via_sampling_impl(
+            bundle_dir,
+            ctx=ctx,
+            agent_name=agent_name,
+            model_id=model_id,
+            max_tokens=max_tokens,
+            write=write,
+        )
 
     @server.tool()
     def scene_detection(

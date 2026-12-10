@@ -132,6 +132,10 @@ def project_transcript_cues(
             disposition = "excluded_confirmed"
             reasons = ["empty_cue"]
             action = "omit_from_projection"
+        elif "[DELIBERATE_MUTE" in text:
+            disposition = "review_gap"
+            reasons = ["deliberate_mute_anchor_preserved"]
+            action = "retain"
         elif _is_punctuation_only(text):
             disposition = "excluded_confirmed"
             reasons = ["punctuation_only_cue"]

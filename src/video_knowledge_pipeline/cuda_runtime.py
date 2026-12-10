@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
+from .path_defaults import workspace_root
 CUDA_PACKAGE_NAMES = (
     "nvidia.cublas",
     "nvidia.cudnn",
@@ -66,7 +67,19 @@ def cuda_dll_discovery_status(package_names: Iterable[str] = CUDA_PACKAGE_NAMES)
     }
 
 
-def ensure_windows_cuda_dll_dirs(package_names: Iterable[str] = CUDA_PACKAGE_NAMES, *, register: bool = True) -> dict[str, Any]:
+def asr_cuda_dll_dirs() -> list[Path]:
+    explicit = os.environ.get("LECTURE_ASR_PYTHON", "").strip()
+    roots = [Path(sys.prefix), workspace_root() / "video-knowledge-pipeline" / ".conda-lecture-asr"]
+    if explicit:
+        folder = Path(explicit).expanduser().parent
+        roots.insert(0, folder.parent if folder.name.lower() == "scripts" else folder)
+    return [path for root in roots for path in (root / "Lib/site-packages/torch/lib", root / "Library/bin")]
+
+
+def ensure_windows_cuda_dll_dirs(
+    package_names: Iterable[str] = CUDA_PACKAGE_NAMES, *, register: bool = True,
+    extra_dirs: Iterable[str | Path] = (),
+) -> dict[str, Any]:
     """Register discovered NVIDIA package bin dirs with Windows DLL search path.
 
     The function is safe to call repeatedly. On non-Windows platforms it returns a
@@ -84,14 +97,18 @@ def ensure_windows_cuda_dll_dirs(package_names: Iterable[str] = CUDA_PACKAGE_NAM
         report.update({"status": "already_ready", "registered_dirs": []})
         return report
 
-    dirs = discover_nvidia_bin_dirs(package_names)
+    dirs = list(dict.fromkeys([*discover_nvidia_bin_dirs(package_names),
+                              *(Path(path).resolve() for path in extra_dirs if path and Path(path).is_dir())]))
     existing_path_entries = os.environ.get("PATH", "").split(os.pathsep) if os.environ.get("PATH") else []
     prepended: list[str] = []
     registered: list[str] = []
     for path in dirs:
         resolved = str(path)
         if register:
-            _CUDA_DLL_HANDLES.append(os.add_dll_directory(resolved))
+            try:
+                _CUDA_DLL_HANDLES.append(os.add_dll_directory(resolved))
+            except OSError:
+                continue
             registered.append(resolved)
         if resolved not in existing_path_entries and resolved not in prepended:
             prepended.append(resolved)

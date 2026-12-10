@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import html
 import io
+import re
 import shutil
 import subprocess
 import warnings
@@ -75,7 +76,7 @@ def html_document(markdown: str, title: str) -> str:
             f"<title>{html.escape(title)}</title><style>{CSS}</style><body>{body}</body></html>")
 
 
-def export_format(markdown: str, target: Path, *, title: str, pandoc: str = "") -> None:
+def export_format(markdown: str, target: Path, *, title: str, pandoc: str = "", reader_pdf: bool = False) -> None:
     suffix = target.suffix
     if suffix == ".md":
         target.write_text(markdown, encoding="utf-8")
@@ -85,7 +86,22 @@ def export_format(markdown: str, target: Path, *, title: str, pandoc: str = "") 
         # Unlike BiliNote's whole export module, this public API imports no app/provider config.
         from markdown_pdf import MarkdownPdf, Section
         pdf = MarkdownPdf(toc_level=2)
-        pdf.add_section(Section(markdown, toc=True), user_css=PDF_CSS)
+        sections = [markdown]
+        if reader_pdf:
+            chunks = re.split(r"(?m)(?=^##[ \t]+|^### 章节 \d+\b)", markdown)
+            # Keep the title with the first content section and begin the
+            # other sections and illustrated chapters on fresh pages.
+            sections = []
+            pending = chunks[0]
+            for chunk in chunks[1:]:
+                pending += chunk
+                if len(chunk.strip().splitlines()) > 1:
+                    sections.append(pending)
+                    pending = ""
+            if pending:
+                sections.append(pending)
+        for text in sections:
+            pdf.add_section(Section(text, toc=True), user_css=PDF_CSS)
         pdf.meta["title"] = title
         pdf.save(str(target))
     elif suffix == ".docx":

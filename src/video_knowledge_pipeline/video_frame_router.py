@@ -217,7 +217,42 @@ def _score_temporal(item: dict[str, Any], text: str, frame_count: int) -> tuple[
     if _safe_float(item.get("end")) - _safe_float(item.get("start")) >= 2.0 and frame_count >= 2:
         score += 1
         reasons.append("multi_second_frame_span")
-    if any(word in text for word in ["scene_change", "mouse", "cursor", "click", "drag", "scroll", "operation", "workflow", "demo", "step", "操作", "鼠标", "点击", "拖动", "滚动", "演示", "流程", "变化", "步骤"]):
+    if any(
+        word in text
+        for word in [
+            "scene_change",
+            "mouse",
+            "cursor",
+            "click",
+            "drag",
+            "scroll",
+            "operation",
+            "workflow",
+            "demo",
+            "step",
+            "操作",
+            "鼠标",
+            "点击",
+            "拖动",
+            "滚动",
+            "演示",
+            "流程",
+            "变化",
+            "步骤",
+            "不要勾",
+            "别勾",
+            "勾上",
+            "别点",
+            "不要点",
+            "右上角",
+            "左下角",
+            "左上角",
+            "右下角",
+            "手势",
+            "这个数",
+            "看这里",
+        ]
+    ):
         score += 2
         reasons.append("operation_or_change_signal")
     return score, reasons

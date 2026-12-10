@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import argparse
+import json
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
 from .models import now_iso
-from .path_defaults import local_model_root, source_reviews_root, tool_source_review_root
+from .path_defaults import local_model_root, local_tools_root, source_reviews_root, tool_source_review_root
 from .storage import bundle_write_lock, read_json, write_json
 from .tagger_import import import_tagger_annotations
 from .file_hash import sha256_file
@@ -79,6 +83,7 @@ def general_tagger_status(
     source = _source_root(source_root, discovery=discovery)
     checkpoint = _checkpoint(checkpoint_path, discovery=discovery)
     tokenizer = _tokenizer_root(discovery=discovery)
+    worker_python = _resolve_ram_plus_python(source)
     blockers: list[str] = []
     if source is None:
         blockers.append("recognize_anything_source_missing")
@@ -96,6 +101,7 @@ def general_tagger_status(
         "source_root": str(source or ""),
         "checkpoint_path": str(checkpoint or ""),
         "tokenizer_root": str(tokenizer or ""),
+        "worker_python": str(worker_python or ""),
         "model_discovery": discovery,
         "threshold_floor": DEFAULT_THRESHOLD_FLOOR,
         "blockers": blockers,
@@ -189,6 +195,38 @@ def run_general_tagger(
             error = {"code": "general_tagger_runtime_not_ready", "blockers": sorted(set(blockers))}
         else:
             try:
+                if backend is None and not _can_import_ram_in_process(source):
+                    uncached_paths: list[Path] = []
+                    for frame in frames:
+                        fp = safe_path(root, str(frame["frame_path"]))
+                        fsha = sha256_file(fp)
+                        cache = (
+                            StageCache(Path(cache_dir) / str(frame["frame_id"]), frame["frame_path"])
+                            if cache_dir is not None
+                            else None
+                        )
+                        cid = canonical_json_sha256(
+                            {
+                                "model": MODEL,
+                                "revision": revision,
+                                "frame_sha256": fsha,
+                                "frame": {k: v for k, v in frame.items() if k != "frame_path"},
+                                "language": prefer_language,
+                                "adapter_sha256": sha256_file(Path(__file__)),
+                            }
+                        )
+                        cached = cache.load_json("continuous-tag-frame", "annotation.json", identity=cid) if cache is not None else None
+                        if not isinstance(cached, dict):
+                            uncached_paths.append(fp)
+                    if uncached_paths:
+                        precomputed = _run_ram_plus_worker_batch(
+                            uncached_paths,
+                            source_root=source,
+                            checkpoint=checkpoint,
+                            tokenizer_root=_tokenizer_root(),
+                            device=device,
+                        )
+                        backend = lambda frame_p, _pre=precomputed: _pre[str(Path(frame_p).resolve())]
                 for frame in frames:
                     frame_path = safe_path(root,str(frame['frame_path']))
                     frame_sha256 = sha256_file(frame_path)
@@ -418,6 +456,45 @@ def bundle_frame_records(
             values = integrated["evidence_frame_paths"]
         if not values and item.get("frame_path"):
             values = [item["frame_path"]]
+        asset_by_source: dict[str, str] = {}
+        asset_paths: list[str] = []
+        for asset in item.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            rel = str(asset.get("path") or "").strip()
+            src = str(asset.get("source") or "").strip()
+            if rel and (root / rel).is_file():
+                asset_paths.append(rel)
+                if src:
+                    asset_by_source[src.casefold()] = rel
+                    try:
+                        asset_by_source[str(Path(src).expanduser().resolve()).casefold()] = rel
+                    except OSError:
+                        pass
+        if values and asset_by_source:
+            remapped: list[Any] = []
+            for v in values:
+                if isinstance(v, dict):
+                    raw = str(v.get("path") or "").strip()
+                    mapped = asset_by_source.get(raw.casefold())
+                    if mapped is None and raw:
+                        try:
+                            mapped = asset_by_source.get(str(Path(raw).expanduser().resolve()).casefold())
+                        except OSError:
+                            mapped = None
+                    remapped.append({**v, "path": mapped} if mapped else v)
+                else:
+                    raw = str(v or "").strip()
+                    mapped = asset_by_source.get(raw.casefold())
+                    if mapped is None and raw:
+                        try:
+                            mapped = asset_by_source.get(str(Path(raw).expanduser().resolve()).casefold())
+                        except OSError:
+                            mapped = None
+                    remapped.append(mapped or v)
+            values = remapped
+        elif not values and asset_paths:
+            values = asset_paths
         frames = _image_records(
             root,
             values,
@@ -706,3 +783,150 @@ def _float(value: Any) -> float:
 
 def _md(value: Any) -> str:
     return str(value or "").replace("|", "\\|").replace("\n", " ")
+
+
+def _can_import_ram_in_process(source_root: Path | None) -> bool:
+    if source_root is None:
+        return False
+    try:
+        if str(source_root) not in sys.path:
+            sys.path.insert(0, str(source_root))
+        import torch  # noqa: F401
+        from ram import get_transform, inference_ram  # noqa: F401
+        from ram.models import ram_plus  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _probe_ram_python(python_exec: Path, source_root: Path | None) -> bool:
+    if not python_exec.is_file() or source_root is None:
+        return False
+    code = (
+        f"import sys; sys.path.insert(0, {str(source_root)!r}); "
+        "import torch; from ram import get_transform, inference_ram; "
+        "from ram.models import ram_plus; "
+        "raise SystemExit(0 if torch.cuda.is_available() else 2)"
+    )
+    try:
+        completed = subprocess.run(
+            [str(python_exec), "-c", code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+            check=False,
+        )
+        return completed.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_ram_plus_python(source_root: Path | None) -> Path | None:
+    env_py = str(os.environ.get("VKP_RAM_PLUS_PYTHON") or "").strip()
+    if env_py:
+        p = Path(env_py).expanduser().resolve()
+        if p.is_file():
+            return p
+    if _can_import_ram_in_process(source_root):
+        return Path(sys.executable).resolve()
+    tools = local_tools_root()
+    candidates = [
+        tools / "mineru-venv" / "Scripts" / "python.exe",
+        tools / "ram-plus-venv" / "Scripts" / "python.exe",
+        tools / "mineru-venv" / "bin" / "python",
+        tools / "ram-plus-venv" / "bin" / "python",
+    ]
+    for candidate in candidates:
+        if _probe_ram_python(candidate, source_root):
+            return candidate.resolve()
+    return None
+
+
+def _run_ram_plus_worker_batch(
+    frame_paths: list[Path],
+    *,
+    source_root: Path | None,
+    checkpoint: Path | None,
+    tokenizer_root: Path | None,
+    device: str,
+) -> dict[str, dict[str, object]]:
+    if device == "cpu":
+        raise RuntimeError("gpu_required_for_local_model")
+    if source_root is None or checkpoint is None or tokenizer_root is None:
+        raise FileNotFoundError("RAM++ source, checkpoint, and tokenizer are required")
+    worker_py = _resolve_ram_plus_python(source_root)
+    if worker_py is None:
+        raise RuntimeError("ram_plus_gpu_worker_python_not_found")
+    unique_paths = list(dict.fromkeys(str(Path(p).resolve()) for p in frame_paths))
+    src_root = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    with tempfile.TemporaryDirectory(prefix="vkp-ram-worker-") as tmp_dir:
+        in_file = Path(tmp_dir) / "ram-worker-input.json"
+        out_file = Path(tmp_dir) / "ram-worker-output.json"
+        in_file.write_text(
+            json.dumps(
+                {
+                    "source_root": str(source_root),
+                    "checkpoint": str(checkpoint),
+                    "tokenizer_root": str(tokenizer_root),
+                    "device": device,
+                    "frame_paths": unique_paths,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cmd = [
+            str(worker_py),
+            "-m",
+            "video_knowledge_pipeline.general_tagger_adapter",
+            "--ram-worker-input",
+            str(in_file),
+            "--ram-worker-output",
+            str(out_file),
+        ]
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+        if completed.returncode != 0 or not out_file.is_file():
+            detail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()[-1000:]
+            raise RuntimeError(f"ram_plus_worker_failed (rc={completed.returncode}, worker={worker_py}): {detail}")
+        payload = json.loads(out_file.read_text(encoding="utf-8"))
+        results = payload.get("results")
+        if not isinstance(results, dict):
+            raise RuntimeError("ram_plus_worker_invalid_payload")
+        return results
+
+
+def _ram_worker_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="vkp-ram-plus-worker")
+    parser.add_argument("--ram-worker-input", required=True)
+    parser.add_argument("--ram-worker-output", required=True)
+    args = parser.parse_args(argv)
+    req = json.loads(Path(args.ram_worker_input).read_text(encoding="utf-8"))
+    source = Path(req["source_root"]).resolve()
+    checkpoint = Path(req["checkpoint"]).resolve()
+    tokenizer = Path(req["tokenizer_root"]).resolve()
+    os.environ["VKP_RAM_PLUS_TOKENIZER"] = str(tokenizer)
+    infer = _ram_plus_backend(source, checkpoint, device=str(req.get("device") or "cuda"))
+    results: dict[str, dict[str, object]] = {}
+    for raw_path in req.get("frame_paths") or []:
+        p = Path(raw_path).resolve()
+        results[str(p)] = infer(p)
+    Path(args.ram_worker_output).write_text(
+        json.dumps({"ok": True, "count": len(results), "results": results}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_ram_worker_main())

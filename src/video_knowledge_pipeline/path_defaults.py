@@ -10,7 +10,18 @@ def project_root() -> Path:
 
 def workspace_root() -> Path:
     configured = str(os.environ.get("VKP_WORKSPACE_ROOT") or "").strip()
-    return Path(configured).expanduser().resolve() if configured else project_root().parent
+    if configured:
+        return Path(configured).expanduser().resolve()
+    root = project_root()
+    for ancestor in root.parents[:4]:
+        if (ancestor / "tool-source-review").is_dir() or (ancestor / "source-reviews").is_dir():
+            return ancestor
+    return root.parent
+
+
+def local_tools_root() -> Path:
+    configured = str(os.environ.get("VKP_LOCAL_TOOLS_ROOT") or "").strip()
+    return Path(configured).expanduser().resolve() if configured else workspace_root() / "tools"
 
 
 def provider_env_file() -> Path:
@@ -46,7 +57,15 @@ def source_reviews_root() -> Path:
 
 def local_model_root() -> Path:
     configured = str(os.environ.get("VKP_LOCAL_MODEL_ROOT") or "").strip()
-    return Path(configured).expanduser().resolve() if configured else project_root() / ".local" / "models"
+    if configured:
+        return Path(configured).expanduser().resolve()
+    local_default = project_root() / ".local" / "models"
+    if local_default.is_dir() and any(local_default.iterdir()):
+        return local_default
+    ws_models = workspace_root() / ".local" / "models"
+    if ws_models.is_dir() and any(ws_models.iterdir()):
+        return ws_models
+    return local_default
 
 
 def dataset_root() -> Path:

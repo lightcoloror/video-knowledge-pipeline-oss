@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .asr_adapter import read_asr_segment_dicts
-from .asr_execution import run_asr_plan
+from .asr_execution import inspect_asr_run_native_crash, run_asr_plan
 from .asr_review_audit import build_review_audit
 from .file_hash import sha256_file
 from .storage import read_json as _read_json, write_json
@@ -266,8 +266,19 @@ def run_qwen_failed_window_recovery(plan: dict[str, Any] | str | Path, *, execut
         raise ValueError('saved recovery child plan drift')
     run = run_asr_plan(plan['child_plan_json'], execute=True, normalize=False,
                        resume=True, timeout_seconds=timeout_seconds)
+    crash_info = inspect_asr_run_native_crash(run)
     raw = run.get('raw_output_json') or plan['child_plan']['expected_output_json']
-    if not Path(raw).is_file():
+    if crash_info['native_crash_detected']:
+        result = {
+            'status': 'recovery_circuit_broken_native_crash',
+            'ok': False,
+            'run': run,
+            'plan_id': plan['plan_id'],
+            'circuit_broken': True,
+            'reason': 'native_crash_circuit_breaker',
+            **crash_info,
+        }
+    elif not Path(raw).is_file():
         result = {'status': 'recovery_failed', 'ok': False, 'run': run, 'plan_id': plan['plan_id']}
     else:
         reference = compose_qwen_failed_window_recovery(plan, recovered_json=raw, write=True)

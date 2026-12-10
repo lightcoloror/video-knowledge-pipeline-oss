@@ -13,12 +13,26 @@ from pathlib import Path
 from typing import Any
 
 from .media_tools import resolve_media_tool
-from .storage import write_json
+from .models import now_iso
+from .path_defaults import local_model_root
+from .storage import read_json, write_json, write_text_atomic
 from .file_hash import sha256_file
 from .transcript import parse_transcript
 
 
 SCHEMA = "video_knowledge_pipeline.qwen3_forced_aligner_output.v1"
+DEFAULT_HF_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
+
+
+def resolve_local_forced_aligner_model(model: str | None = None) -> str:
+    requested = str(model or "").strip()
+    if requested and requested != DEFAULT_HF_MODEL:
+        candidate = Path(requested).expanduser()
+        return str(candidate.resolve()) if candidate.exists() else requested
+    local_dir = local_model_root() / "Qwen3-ForcedAligner-0.6B"
+    if local_dir.is_dir() and (local_dir / "config.json").is_file():
+        return str(local_dir.resolve())
+    return requested or DEFAULT_HF_MODEL
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,6 +80,7 @@ def run_qwen3_forced_alignment(
     media = Path(input_path).expanduser().resolve()
     transcript = Path(transcript_path).expanduser().resolve()
     output = Path(output_path).expanduser().resolve()
+    model = resolve_local_forced_aligner_model(model)
     if not media.exists():
         return _write_failure(output, "input_not_found", f"input not found: {media}", model=model)
     if not transcript.exists():
@@ -315,6 +330,170 @@ def _failure(code: str, error: str, *, model: str) -> dict[str, Any]:
         "error_code": code,
         "error": error,
     }
+
+
+def _render_bundle_markdown(payload: dict[str, Any]) -> str:
+    words = payload.get("words") if isinstance(payload.get("words"), list) else []
+    lines = [
+        "# Qwen3 Forced Aligner Word-Level Timestamps",
+        "",
+        f"- Status: `{payload.get('status')}` (`ok={payload.get('ok')}`)",
+        f"- Model: `{payload.get('model')}`",
+        f"- Device / Dtype: `{payload.get('device')}` / `{payload.get('dtype')}`",
+        f"- Language: `{payload.get('language')}` | Timing resolution: `{payload.get('timing_resolution_seconds')}s`",
+        f"- Words: `{payload.get('word_count', len(words))}` | Chunks: `{payload.get('chunk_count', 0)}` | Monotonic: `{payload.get('timestamps_monotonic')}`",
+        f"- Transcript source: `{payload.get('transcript_path')}`",
+        "",
+        "## Sample Word Timestamps (First 40)",
+        "",
+        "| # | Text | Start (s) | End (s) | Chunk |",
+        "|---:|---|---:|---:|---:|",
+    ]
+    for idx, row in enumerate(words[:40], start=1):
+        txt = str(row.get("text") or "").replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| {idx} | {txt} | {row.get('start')} | {row.get('end')} | {row.get('chunk_index', 0)} |")
+    if payload.get("error"):
+        lines.extend(["", f"- Error: `{payload.get('error_code', '')}` — {payload.get('error')}"])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_bundle_forced_alignment(
+    bundle_dir: str | Path,
+    *,
+    media_path: str | Path | None = None,
+    transcript_path: str | Path | None = None,
+    model: str | None = None,
+    language: str = "Chinese",
+    device: str = "cuda",
+    chunk_seconds: int = 120,
+    python_executable: str | None = None,
+    write: bool = True,
+) -> dict[str, Any]:
+    """Run local Qwen3-ForcedAligner-0.6B on a VKP bundle, delegating to the ASR env when needed."""
+    from .asr_runner import _resolve_alignment_transcript, _resolve_python_executable
+
+    root = Path(bundle_dir).expanduser().resolve()
+    manifest_path = root / "manifest.json"
+    manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+    manifest = manifest if isinstance(manifest, dict) else {}
+
+    resolved_media: Path | None = None
+    for candidate in (
+        media_path,
+        manifest.get("media_path"),
+        manifest.get("source_media_path"),
+        manifest.get("source_video"),
+    ):
+        if candidate:
+            p = Path(str(candidate)).expanduser()
+            if not p.is_absolute():
+                p = root / p
+            if p.is_file():
+                resolved_media = p.resolve()
+                break
+    if resolved_media is None:
+        raise FileNotFoundError(f"media_path not found for forced alignment in {root}")
+
+    resolved_transcript = _resolve_alignment_transcript(root, transcript_path)
+    if resolved_transcript is None:
+        raise FileNotFoundError(f"transcript not found for forced alignment in {root}")
+
+    resolved_model = resolve_local_forced_aligner_model(model)
+    exports_dir = root / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    output_json = exports_dir / "forced-alignment.json"
+    output_md = exports_dir / "forced-alignment.md"
+
+    in_process_ready = False
+    try:
+        import qwen_asr  # noqa: F401
+        import soundfile  # noqa: F401
+        in_process_ready = True
+    except Exception:
+        in_process_ready = False
+
+    if in_process_ready and not python_executable:
+        payload = run_qwen3_forced_alignment(
+            input_path=str(resolved_media),
+            transcript_path=str(resolved_transcript),
+            output_path=str(output_json),
+            model=resolved_model,
+            language=language,
+            device=device,
+            chunk_seconds=chunk_seconds,
+        )
+    else:
+        py_exec = str(python_executable or _resolve_python_executable())
+        src_root = str(Path(__file__).resolve().parents[1])
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+        cmd = [
+            py_exec,
+            "-m",
+            "video_knowledge_pipeline.qwen3_forced_aligner_runner",
+            "--input",
+            str(resolved_media),
+            "--transcript",
+            str(resolved_transcript),
+            "--output",
+            str(output_json),
+            "--model",
+            resolved_model,
+            "--language",
+            language,
+            "--device",
+            device,
+            "--chunk-seconds",
+            str(max(30, int(chunk_seconds or 300))),
+        ]
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+        if output_json.is_file():
+            payload = read_json(output_json)
+            if not isinstance(payload, dict):
+                payload = _failure("forced_aligner_invalid_output", "output JSON is not an object", model=resolved_model)
+        else:
+            err_tail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()[-1000:]
+            payload = _failure(
+                "forced_aligner_subprocess_failed",
+                f"rc={completed.returncode}; worker={py_exec}; {err_tail}",
+                model=resolved_model,
+            )
+            if write:
+                write_json(output_json, payload)
+        payload["worker_python"] = py_exec
+
+    payload["bundle_dir"] = str(root)
+    payload["updated_at"] = now_iso()
+    payload["artifacts"] = {
+        "json": "exports/forced-alignment.json",
+        "markdown": "exports/forced-alignment.md",
+    }
+    if write:
+        write_json(output_json, payload)
+        write_text_atomic(output_md, _render_bundle_markdown(payload))
+        if manifest_path.is_file():
+            manifest["forced_alignment_json"] = "exports/forced-alignment.json"
+            manifest["forced_alignment_markdown"] = "exports/forced-alignment.md"
+            manifest["forced_alignment_summary"] = {
+                "status": payload.get("status"),
+                "ok": bool(payload.get("ok")),
+                "model": payload.get("model"),
+                "word_count": payload.get("word_count", 0),
+                "timestamps_monotonic": bool(payload.get("timestamps_monotonic")),
+                "timing_resolution_seconds": payload.get("timing_resolution_seconds"),
+                "updated_at": payload.get("updated_at"),
+            }
+            write_json(manifest_path, manifest)
+    return payload
 
 
 if __name__ == "__main__":

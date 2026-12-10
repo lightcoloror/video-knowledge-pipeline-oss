@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import re
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from .file_hash import sha256_file
 from .media_tools import resolve_media_tool
@@ -13,6 +16,45 @@ from .transcript import transcript_excerpt
 
 
 _END_SEEK_MARGIN_SECONDS = 0.1
+_SAFE_TAIL_SAMPLING_MARGIN_SECONDS = 0.5
+logger = logging.getLogger(__name__)
+
+
+def _optional_positive_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric <= 0:
+        return None
+    return numeric
+
+
+def safe_sampling_upper_bound(
+    duration_seconds: float | None = None,
+    *,
+    video_stream_duration: float | None = None,
+    format_duration: float | None = None,
+    margin_seconds: float = _SAFE_TAIL_SAMPLING_MARGIN_SECONDS,
+) -> float | None:
+    """Return a safe upper sampling timestamp clamped inside decodable stream bounds."""
+    candidates = [
+        value
+        for value in (
+            _optional_positive_float(video_stream_duration),
+            _optional_positive_float(format_duration),
+        )
+        if value is not None
+    ]
+    if not candidates:
+        fallback = _optional_positive_float(duration_seconds)
+        if fallback is not None:
+            candidates = [fallback]
+    if not candidates:
+        return None
+    return max(0.0, min(candidates) - float(margin_seconds))
 
 
 def probe_video(path: str | Path) -> VideoMetadata:
@@ -30,10 +72,18 @@ def probe_video(path: str | Path) -> VideoMetadata:
         height=metadata.get("height"),
         fps=metadata.get("fps"),
         sha256=sha,
+        video_stream_duration_seconds=_optional_positive_float(metadata.get("video_stream_duration_seconds")),
+        format_duration_seconds=_optional_positive_float(metadata.get("format_duration_seconds")),
     )
 
 
-def fixed_timepoints(duration: float, interval: float, max_points: int) -> list[tuple[float, str]]:
+def fixed_timepoints(
+    duration: float,
+    interval: float,
+    max_points: int,
+    *,
+    max_timestamp: float | None = None,
+) -> list[tuple[float, str]]:
     if max_points <= 0:
         return []
     if duration <= 0:
@@ -45,6 +95,8 @@ def fixed_timepoints(duration: float, interval: float, max_points: int) -> list[
     # decodable interval instead of creating an EOF-only evidence segment.
     end_margin = min(_END_SEEK_MARGIN_SECONDS, duration / 2)
     last_seek_time = max(0.0, duration - end_margin)
+    if max_timestamp is not None and math.isfinite(float(max_timestamp)):
+        last_seek_time = min(last_seek_time, max(0.0, float(max_timestamp)))
     interval = max(1.0, interval)
     points = []
     current = 0.0
@@ -132,12 +184,21 @@ def build_segments(
     return segments
 
 
-def extract_segment_frames(video_path: str | Path, output_dir: str | Path, segments: list[EvidenceSegment]) -> None:
+def extract_segment_frames(
+    video_path: str | Path,
+    output_dir: str | Path,
+    segments: list[EvidenceSegment],
+    *,
+    warnings: list[str] | None = None,
+) -> list[str]:
     ffmpeg = resolve_media_tool("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg was not found; set LECTURE_FFMPEG_DIR or FFMPEG_BINARY")
     frame_dir = Path(output_dir)
     frame_dir.mkdir(parents=True, exist_ok=True)
+    extracted_count = 0
+    frame_warnings: list[str] = []
+    total_segments = len(segments)
     for index, segment in enumerate(segments, start=1):
         target = frame_dir / f"{index:03d}_{_timestamp_for_filename(segment.midpoint)}.jpg"
         command = [
@@ -161,11 +222,22 @@ def extract_segment_frames(video_path: str | Path, output_dir: str | Path, segme
         if result.returncode != 0:
             raise RuntimeError(result.stderr.strip() or f"ffmpeg failed for {target}")
         if not target.is_file() or target.stat().st_size <= 0:
-            raise RuntimeError(
+            message = (
                 f"ffmpeg produced no frame for {target} at {segment.midpoint:.3f}s; "
                 "the sampling point may be outside the decodable interval"
             )
+            if index == total_segments and extracted_count > 0:
+                if target.exists():
+                    target.unlink(missing_ok=True)
+                logger.warning("Skipping out-of-bounds tail frame: %s", message)
+                frame_warnings.append(message)
+                if warnings is not None:
+                    warnings.append(message)
+                continue
+            raise RuntimeError(message)
         segment.frame_paths.append(str(target))
+        extracted_count += 1
+    return frame_warnings
 
 
 def _probe_with_ffprobe(path: Path) -> dict:
@@ -206,12 +278,16 @@ def _probe_with_ffprobe(path: Path) -> dict:
     # Container duration commonly follows the longest audio stream. When
     # audio extends beyond video, that value is valid for the container but
     # not decodable for frame extraction. Prefer the video stream bound.
-    duration = video_stream.get("duration") or data.get("format", {}).get("duration") or 0
+    video_stream_duration = _optional_positive_float(video_stream.get("duration"))
+    format_duration = _optional_positive_float(data.get("format", {}).get("duration"))
+    duration = video_stream_duration if video_stream_duration is not None else (format_duration or 0)
     return {
         "audio_stream_count": sum(stream.get("codec_type") == "audio" for stream in streams),
         "video_stream_count": len(visual_streams),
         "attached_picture_count": sum(bool((stream.get("disposition") or {}).get("attached_pic")) for stream in streams),
         "duration_seconds": float(duration),
+        "video_stream_duration_seconds": video_stream_duration,
+        "format_duration_seconds": format_duration,
         "width": video_stream.get("width"),
         "height": video_stream.get("height"),
         "fps": _parse_fps(video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate")),

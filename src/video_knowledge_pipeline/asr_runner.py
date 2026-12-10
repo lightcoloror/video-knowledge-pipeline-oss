@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +176,9 @@ def plan_asr_run(
 
     runtime_profile = asr_runtime_profile()
     model = model or _runtime_model_for_preset(preset, runtime_profile)
+    if preset == "faster-whisper" and not model:
+        from .whisper_targeted_asr import resolve_local_whisper_model
+        model = resolve_local_whisper_model(allow_turbo=False) or "large-v3"
     if punc_model is None:
         punc_model = str(runtime_profile.get("punc_model") or "").strip() or None
     if spk_model is None and runtime_profile.get("enable_diarization"):
@@ -190,8 +194,11 @@ def plan_asr_run(
     preset_info = ASR_PRESETS[preset]
     output_json = output_dir / ("segments.json" if preset == "moss-transcribe-diarize" else "raw-asr-output.json")
     python_executable = _resolve_python_executable()
+    if preset == "faster-whisper":
+        python_executable = _resolve_faster_whisper_python(python_executable)
     configured_device = str(runtime_profile.get("device") or "").strip()
-    local_device = configured_device if configured_device in {"cuda", "cpu", "auto"} else default_local_asr_device(python_executable)
+    local_device = (configured_device if configured_device in {"cuda", "cpu", "auto"} else
+                    "auto" if preset == "faster-whisper" else default_local_asr_device(python_executable))
     command_path = _resolve_command_path(preset_info)
     runtime_probe = _command_runtime_probe(preset=preset, command_path=command_path)
     module_available = _module_available_in_python(str(preset_info["module"]), python_executable)
@@ -242,10 +249,17 @@ def plan_asr_run(
         availability_blockers.append(
             f"speaker_model_missing_or_not_downloaded:{speaker_model_readiness['model']}"
         )
+    model_ready = _model_ready(preset=preset, model=model or _default_model_for_preset(preset))
+    if preset == "faster-whisper":
+        if not module_available:
+            availability_blockers.append("faster_whisper_python_unavailable:set_LECTURE_FASTER_WHISPER_PYTHON")
+        if not model_ready["ready"]:
+            availability_blockers.append("faster_whisper_local_model_missing:set_LECTURE_WHISPER_MODEL_PATH")
     plan = {
         "run_id": run_id,
         "project": str(paths["root"]),
         "preset": preset,
+        "language": language,
         "provider": preset_info["provider"],
         "media_path": str(media),
         "alignment_transcript": str(alignment_transcript) if alignment_transcript else "",
@@ -304,7 +318,7 @@ def plan_asr_run(
             "required_models_ready": not availability_blockers,
             "blockers": availability_blockers,
         },
-        "model_ready": _model_ready(preset=preset, model=model or _default_model_for_preset(preset)),
+        "model_ready": model_ready,
         "model_readiness": {
             "speaker": speaker_model_readiness,
             "required_models_ready": not availability_blockers,
@@ -719,6 +733,7 @@ def _resolve_alignment_transcript(root: Path, value: str | Path | None) -> Path 
         candidates.append(path if path.is_absolute() else root / path)
     candidates.extend(
         [
+            root / "guarded-transcript.json",
             root / "corrected-transcript.json",
             root / "source-arbitrated-transcript.json",
             root / "postprocessed-transcript.json",
@@ -765,8 +780,16 @@ def _resolve_python_executable() -> str:
         for candidate in (scripts / "python.exe", scripts.parent / "python.exe"):
             if candidate.exists():
                 return str(candidate.resolve())
+    from .path_defaults import workspace_root
+
     root = Path(__file__).resolve().parents[2]
-    for env_dir in (root / ".conda-lecture-asr", root / ".venv-lecture-asr"):
+    env_dirs = (
+        root / ".conda-lecture-asr",
+        root / ".venv-lecture-asr",
+        workspace_root() / "video-knowledge-pipeline" / ".conda-lecture-asr",
+        workspace_root() / "video-knowledge-pipeline" / ".venv-lecture-asr",
+    )
+    for env_dir in env_dirs:
         for candidate in (env_dir / "python.exe", env_dir / "Scripts" / "python.exe"):
             if candidate.exists():
                 return str(candidate.resolve())
@@ -789,6 +812,18 @@ def _module_available_in_python(module: str, python_executable: str) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return completed.returncode == 0
+
+
+def _resolve_faster_whisper_python(asr_python: str) -> str:
+    explicit = os.environ.get("LECTURE_FASTER_WHISPER_PYTHON", "").strip()
+    if explicit:
+        return explicit
+    from .path_defaults import workspace_root
+    interpreter = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    installed = workspace_root() / "video-knowledge-pipeline" / ".venv" / interpreter
+    candidates = (asr_python, sys.executable, str(installed))
+    return next((path for path in dict.fromkeys(candidates)
+                 if _module_available_in_python("faster_whisper", path)), asr_python)
 
 
 def _command_runtime_probe(*, preset: str, command_path: str) -> dict[str, Any]:
@@ -889,6 +924,11 @@ _MOSS_WEIGHT_INDEX_FILES = (
 
 def _model_ready(*, preset: str, model: str) -> dict[str, Any]:
     model_id = model or ("iic/SenseVoiceSmall" if preset == "sensevoice" else "paraformer-zh")
+    if preset == "faster-whisper":
+        path = Path(model_id).expanduser()
+        ready = (path / "model.bin").is_file()
+        return {"model": model_id, "ready": ready, "cache_matches": [str(path.resolve())] if ready else [],
+                "status": "ready" if ready else "unknown_or_not_downloaded"}
     if preset == "moss-transcribe-diarize":
         return _moss_model_ready(model_id)
     if preset in {"qwen3-asr-0.6b", "qwen3-asr-1.7b", "qwen3-forced-aligner"}:

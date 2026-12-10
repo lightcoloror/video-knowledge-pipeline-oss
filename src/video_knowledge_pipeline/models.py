@@ -79,6 +79,8 @@ class VideoMetadata:
     fps: float | None = None
     sha256: str = ""
     created_at: str = field(default_factory=now_iso)
+    video_stream_duration_seconds: float | None = None
+    format_duration_seconds: float | None = None
 
 
 @dataclass

@@ -28,6 +28,7 @@ def prepare_local_video_run(
     execute_asr: bool = False,
     asr_preset: str = "sensevoice",
     asr_model: str = "iic/SenseVoiceSmall",
+    asr_language: str = "zh",
     transcript_path: str | Path | None = None,
     build_initial_bundle: bool = False,
     sample_interval: float = DEFAULT_LOCAL_FRAME_SAMPLE_INTERVAL_SECONDS,
@@ -105,6 +106,7 @@ def prepare_local_video_run(
                     selected_media,
                     preset=asr_preset,
                     model=asr_model,
+                    language=asr_language,
                     hotword=str(pre_asr_context.get("hotword_text") or ""),
                 )
                 stage_results.append(
@@ -153,9 +155,16 @@ def prepare_local_video_run(
             extract_frames=extract_frames,
         )
         bundle_status = str(initial_bundle.get("status") or "")
+        bundle_warnings = [str(item) for item in (initial_bundle.get("warnings") or []) if str(item).strip()]
         if bundle_status == "ok":
             stage_results.append(
-                {"stage": "initial_bundle", "status": "ok", "error_type": "", "error": ""}
+                {
+                    "stage": "initial_bundle",
+                    "status": "ok",
+                    "error_type": "",
+                    "error": "",
+                    **({"warnings": bundle_warnings} if bundle_warnings else {}),
+                }
             )
         else:
             failed_stages.append("initial_bundle")
@@ -405,6 +414,7 @@ def _build_initial_bundle(
             "bundle_dir": bundle.get("bundle_dir", ""),
             "review_html": bundle.get("review_html_path", ""),
             "manifest_path": bundle.get("manifest_path", ""),
+            "warnings": list(video.get("warnings") or []),
         }
     except Exception as exc:
         return {

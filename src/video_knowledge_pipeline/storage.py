@@ -163,6 +163,9 @@ def _remove_stale_lock(lock_path: Path, *, stale_after_seconds: float) -> bool:
 def _process_is_alive(pid: int) -> bool:
     if pid == os.getpid():
         return True
+    if os.name == "nt":
+        import psutil
+        return psutil.pid_exists(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

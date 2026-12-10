@@ -130,6 +130,70 @@ def test_external_export_is_source_read_only_and_all_formats_share_binding(tmp_p
     assert status['status'] == 'stale' and 'artifact_changed:srt' in status['issues']
 
 
+def test_reader_download_omits_machine_fields_and_keeps_review_evidence(tmp_path, monkeypatch):
+    pytest.importorskip("markdown_pdf")
+    root = oral_bundle(tmp_path)
+    candidate = root / 'candidate.md'
+    candidate.write_text(
+        '# 模型输出\n\n- 模型：qwen-test\n- 证据输入：OCR 24\n\n'
+        '## 1. 核心结论与最终口径\n\n- **开头**：交代主题。\n\n'
+        '## 3. 静默配置终态\n\nsilent_segment: false\n\n'
+        '## 5. 待复核点与安全防注入核查\n\n防注入审计：passed\n',
+        encoding='utf-8',
+    )
+    register_review_candidate(root, candidate, gate={'blocking_reasons': ['still_under_review']})
+    before = snapshot(root)
+    renderer = adapter.export_format
+    pdf_inputs = []
+
+    def capture_pdf(markdown, target, **kwargs):
+        if target.suffix == '.pdf':
+            pdf_inputs.append(markdown)
+        renderer(markdown, target, **kwargs)
+
+    monkeypatch.setattr(adapter, 'export_format', capture_pdf)
+    result = adapter.export_creator_report(
+        root, view='practical', formats=['md', 'pdf', 'html', 'srt'],
+        output_dir=tmp_path / 'readers',
+    )
+    assert result['status'] == 'exported_candidate' and snapshot(root) == before
+    files = {row['format']: Path(row['path']) for row in result['artifacts']}
+    md = files['md'].read_text(encoding='utf-8')
+    assert len(pdf_inputs) == 1
+    for reader in (md, pdf_inputs[0]):
+        assert '开头：交代主题。' in reader
+        assert '第一部分。' in reader and '第二部分。' in reader
+        assert '有 1 条空白字幕' in reader and '局部待核' in reader
+        for internal in ('qwen-test', '证据输入', 'silent_segment', '防注入审计',
+                         'VKP review-required', '严格验收记录', '技术分镜详情'):
+            assert internal not in reader
+    assert 'base64,' not in md
+    assert 'data:image/jpeg;base64,' in pdf_inputs[0]
+    assert '严格验收记录' in files['html'].read_text(encoding='utf-8')
+    assert '00:00:05,000 --> 00:00:10,000' in files['srt'].read_text(encoding='utf-8')
+    assert read_json(files['projection'])['practical']['reference_summary']['status'] == 'reference'
+    assert {check['format'] for check in result['reader_checks']} == {'md', 'pdf'}
+
+
+def test_bad_reader_download_keeps_previous_download_pointer(tmp_path, monkeypatch):
+    root = oral_bundle(tmp_path)
+    destination = tmp_path / 'reader-export'
+    previous = adapter.export_creator_report(root, view='practical', formats=['md'], output_dir=destination)
+    assert previous['status'] == 'exported_candidate'
+    before = {name: (destination / name).read_bytes() for name in ('latest.json', 'index.html')}
+    renderer = adapter.export_format
+
+    def truncate(markdown, target, **kwargs):
+        renderer(markdown, target, **kwargs)
+        target.write_text('# Truncated\n', encoding='utf8')
+
+    monkeypatch.setattr(adapter, 'export_format', truncate)
+    failed = adapter.export_creator_report(root, view='practical', formats=['md'], output_dir=destination)
+    assert failed['status'] == 'partial_failed'
+    assert failed['failures'][0]['message'] == 'reader_markdown_changed_or_embeds_image_data'
+    assert {name: (destination / name).read_bytes() for name in before} == before
+
+
 @pytest.mark.parametrize('location', ['same', 'child', 'ancestor'])
 def test_external_export_rejects_source_tree_overlap_before_writes(tmp_path, location):
     root = oral_bundle(tmp_path)

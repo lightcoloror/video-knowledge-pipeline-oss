@@ -68,6 +68,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--vad-json", default="", help="Optional local speech-VAD evidence used only to prioritize windows")
     parser.add_argument("--no-timestamps", action="store_true")
     parser.add_argument("--no-resume", action="store_true", help="Ignore a matching per-chunk checkpoint and start all requested chunks again")
+    cpu_stage_group = parser.add_mutually_exclusive_group()
+    cpu_stage_group.add_argument(
+        "--load-via-cpu",
+        dest="load_via_cpu",
+        action="store_true",
+        default=None,
+        help="Stage safetensors weights on CPU before moving to CUDA to avoid Windows memmap2 direct-CUDA 0xC0000005 crashes",
+    )
+    cpu_stage_group.add_argument(
+        "--no-load-via-cpu",
+        dest="load_via_cpu",
+        action="store_false",
+        default=None,
+        help="Disable CPU staging and load directly onto target device_map",
+    )
     args = parser.parse_args(argv)
     result = run_qwen3_asr(
         input_path=args.input,
@@ -85,12 +100,74 @@ def main(argv: list[str] | None = None) -> int:
         timestamp_basis=args.timestamp_basis,
         vad_json=args.vad_json or None,
         resume=not args.no_resume,
+        load_via_cpu=args.load_via_cpu,
         progress_callback=stderr_progress_callback,
     )
     print(json.dumps(result, ensure_ascii=False))
     if result.get("status") == "degraded":
         return 2
     return 0 if result.get("ok") else 1
+
+
+def resolve_load_via_cpu(load_via_cpu: bool | None, selected_device: str) -> bool:
+    """Resolve whether to stage weights on CPU before moving to CUDA."""
+    if not str(selected_device or "").startswith("cuda"):
+        return False
+    if load_via_cpu is not None:
+        return bool(load_via_cpu)
+    env_raw = str(os.environ.get("VKP_QWEN_LOAD_VIA_CPU") or "").strip().lower()
+    if env_raw in {"1", "true", "yes", "on"}:
+        return True
+    if env_raw in {"0", "false", "no", "off"}:
+        return False
+    return False
+
+
+def build_qwen_load_kwargs(
+    *,
+    dtype: Any,
+    selected_device: str,
+    max_new_tokens: int,
+    forced_aligner: str = "",
+    load_via_cpu: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Build Qwen3ASRModel.from_pretrained kwargs and optional post-load target device."""
+    stage_on_cpu = bool(load_via_cpu and str(selected_device or "").startswith("cuda"))
+    target_cuda = "cuda:0" if str(selected_device or "").startswith("cuda") else "cpu"
+    load_device_map = "cpu" if stage_on_cpu else target_cuda
+    kwargs: dict[str, Any] = {
+        "dtype": dtype,
+        "device_map": load_device_map,
+        "low_cpu_mem_usage": not stage_on_cpu,
+        "max_inference_batch_size": 1,
+        "max_new_tokens": max(128, int(max_new_tokens or 1024)),
+    }
+    if forced_aligner:
+        kwargs["forced_aligner"] = forced_aligner
+        kwargs["forced_aligner_kwargs"] = {
+            "dtype": dtype,
+            "device_map": load_device_map,
+            **({"low_cpu_mem_usage": False} if stage_on_cpu else {}),
+        }
+    return kwargs, (target_cuda if stage_on_cpu else "")
+
+
+def _move_qwen_runtime_to_device(runtime: Any, target_device: str) -> bool:
+    """Move a CPU-staged Qwen runtime (and optional forced aligner) onto target_device."""
+    if not target_device:
+        return False
+    moved = False
+    for obj in (
+        runtime,
+        getattr(runtime, "model", None),
+        getattr(runtime, "forced_aligner", None),
+        getattr(getattr(runtime, "forced_aligner", None), "model", None),
+    ):
+        to_fn = getattr(obj, "to", None)
+        if callable(to_fn):
+            to_fn(target_device)
+            moved = True
+    return moved
 
 
 def run_qwen3_asr(
@@ -110,6 +187,7 @@ def run_qwen3_asr(
     timestamp_basis: str = "chunk_relative",
     vad_json: str | Path | None = None,
     resume: bool = True,
+    load_via_cpu: bool | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     media = Path(input_path).expanduser().resolve()
@@ -178,19 +256,24 @@ def run_qwen3_asr(
         return _finalize_payload(payload, output, report_path, progress)
     selected_device = _device(device, torch)
     dtype = _torch_dtype(dtype_name, selected_device, torch)
-    kwargs: dict[str, Any] = {
-        "dtype": dtype,
-        "device_map": "cuda:0" if selected_device.startswith("cuda") else "cpu",
-        "low_cpu_mem_usage": True,
-        "max_inference_batch_size": 1,
-        "max_new_tokens": max(128, int(max_new_tokens or 1024)),
-    }
-    if forced_aligner:
-        kwargs["forced_aligner"] = forced_aligner
-        kwargs["forced_aligner_kwargs"] = {"dtype": dtype, "device_map": kwargs["device_map"]}
+    use_cpu_staging = resolve_load_via_cpu(load_via_cpu, selected_device)
+    kwargs, post_load_device = build_qwen_load_kwargs(
+        dtype=dtype,
+        selected_device=selected_device,
+        max_new_tokens=max_new_tokens,
+        forced_aligner=forced_aligner,
+        load_via_cpu=use_cpu_staging,
+    )
     try:
-        progress.emit(stage="model_load", percent=5, message=f"Loading {model} on {selected_device}")
+        load_msg = (
+            f"Loading {model} via CPU staging -> {post_load_device}"
+            if post_load_device
+            else f"Loading {model} on {selected_device}"
+        )
+        progress.emit(stage="model_load", percent=5, message=load_msg)
         runtime = Qwen3ASRModel.from_pretrained(model_source, **kwargs)
+        if post_load_device:
+            _move_qwen_runtime_to_device(runtime, post_load_device)
     except RuntimeError as exc:
         code = "qwen3_asr_cuda_oom" if "out of memory" in str(exc).lower() else "qwen3_asr_runtime_failed"
         payload = _failure(output, code, str(exc), model=model)

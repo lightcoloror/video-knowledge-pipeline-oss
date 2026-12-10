@@ -8,9 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from .asr_consensus import build_asr_consensus
-from .asr_execution import run_asr_plan
+from .asr_diff_adjudication import build_asr_diff_adjudication
+from .asr_execution import inspect_asr_run_native_crash, run_asr_plan
+from .asr_language import asr_language, recognized_language
 from .asr_runner import plan_asr_run, _local_qwen_aligner_path, _model_ready
 from .asr_review_audit import build_review_audit
+from .asr_secondary_provenance import supplied_transcript_engine
 from .asr_comparison_alignment import critical_differences
 from .audio_silence_probe import probe_audio_silence
 from .file_hash import sha256_file
@@ -20,6 +23,8 @@ from .storage import bundle_write_lock, read_json, write_json
 from .transcript import parse_transcript
 from .video import probe_video
 from .qwen_failed_window_recovery import plan_qwen_failed_window_recovery, run_qwen_failed_window_recovery
+
+SECONDARY_PRESETS = ("auto", "qwen3-asr-1.7b", "qwen3-asr-0.6b", "faster-whisper")
 
 
 def _path(root: Path, value: str | Path | None) -> Path | None:
@@ -55,6 +60,7 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
                           secondary_transcript: str | Path | None = None,
                           mode: str = "important", primary_preset: str = "sensevoice",
                           secondary_preset: str = "qwen3-asr-1.7b",
+                          language: str = "auto", secondary_language: str = "auto",
                           secondary_timestamps: str = "auto",
                           speech_activity_json: str | Path | None = None,
                           diarization_json: str | Path | None = None,
@@ -77,8 +83,11 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
             or type(recovery_max_windows) is not int or recovery_max_windows < 1):
         raise ValueError('invalid failed-window recovery policy')
     # This entry point never selects a cloud model or silently downgrades size.
-    if primary_preset != "sensevoice" or secondary_preset not in {"qwen3-asr-1.7b", "qwen3-asr-0.6b"}:
-        raise ValueError("local workflow supports SenseVoice + an explicitly selected Qwen3-ASR preset")
+    if primary_preset != "sensevoice" or secondary_preset not in SECONDARY_PRESETS:
+        raise ValueError("local workflow supports SenseVoice with a local Qwen3-ASR or faster-whisper secondary")
+    language, secondary_language = asr_language(language), asr_language(secondary_language)
+    if secondary_preset == "faster-whisper" and secondary_timestamps != "auto":
+        raise ValueError("faster-whisper uses native segment timestamps; use --secondary-timestamps auto")
     root = Path(bundle_dir).expanduser().resolve()
     manifest = read_json(root / "manifest.json") if (root / "manifest.json").exists() else {}
     prior_review = read_json(root / 'dual-asr-review.json') if (root / 'dual-asr-review.json').is_file() else {}
@@ -89,13 +98,13 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
     diarization = _path(root, diarization_json)
     if primary and secondary and primary == secondary:
         raise ValueError("two independent transcripts required; the same file is not a second ASR")
-    aligner = _local_qwen_aligner_path() or "Qwen/Qwen3-ForcedAligner-0.6B"
-    aligner_ready = bool(_model_ready(preset="qwen3-forced-aligner", model=aligner).get("ready")) if secondary_timestamps == "auto" else secondary_timestamps == "required"
+    aligner_ready = False
     timestamps = {"requested": secondary_timestamps, "use_forced_aligner": aligner_ready,
-                  "precision": "forced_alignment" if aligner_ready else "audio_window_only"}
+                  "precision": "pending"}
     inputs = {"mode": mode, "primary_preset": primary_preset, "secondary_preset": secondary_preset,
+              "language": language, "secondary_language": secondary_language,
               "secondary_timestamps": timestamps,
-              "max_windows": max_windows, "allow_cpu": allow_cpu, "workflow_version": 2}
+              "max_windows": max_windows, "allow_cpu": allow_cpu, "workflow_version": 3}
     inputs['recovery_policy'] = {'enabled': recover_failed_windows,
         'window_seconds': recovery_window_seconds, 'max_windows': recovery_max_windows}
     for name, path in (("media", media), ("primary", primary), ("secondary", secondary),
@@ -113,6 +122,7 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
         "local_only": True, "provenance": "supplied_transcripts_not_execution_attested" if primary or secondary else "local_runner",
         "resume_argv": ["dual-asr-review", str(root), "--mode", mode, "--execute",
                         "--secondary-preset", secondary_preset, "--secondary-timestamps", secondary_timestamps,
+                        "--language", language, "--secondary-language", secondary_language,
                         "--max-windows", str(max_windows)]}
     for flag, path in (("--media-path", media), ("--primary-transcript", primary),
                        ("--secondary-transcript", secondary), ("--speech-activity-json", activity),
@@ -132,15 +142,21 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
             write_json(root / "dual-asr-review.json", result)
         return result
 
-    def full_run(role: str, supplied: Path | None, preset: str) -> Path | None:
+    def full_run(role: str, supplied: Path | None, preset: str, run_language: str) -> Path | None:
         if supplied:
             if not parse_transcript(supplied):
                 raise ValueError(f"empty {role} transcript")
-            result["stages"][role] = {"status": "supplied", "path": str(supplied), "sha256": sha256_file(supplied)}
+            result["stages"][role] = {
+                "status": "supplied", "path": str(supplied), "sha256": sha256_file(supplied),
+                "engine": supplied_transcript_engine(supplied),
+            }
             return supplied
         cached = previous.get("stages", {}).get(role, {})
         path = Path(cached["path"]) if cached.get("path") else None
-        if path and path.is_file() and cached.get("sha256") == sha256_file(path) and cached.get("status") in {"completed", "composed_reference"}:
+        if (path and path.is_file() and cached.get("sha256") == sha256_file(path)
+                and cached.get("status") in {"completed", "composed_reference"}
+                and cached.get("preset") == preset and cached.get("language") == run_language
+                and (role != "secondary" or cached.get("timestamp_capability") == timestamps)):
             result["stages"][role] = {**cached, "reused": True}
             return path
         if not execute:
@@ -151,10 +167,34 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
         result["stages"][role] = {"status": "running", "preset": preset}
         save()
         started = time.perf_counter()
-        plan = plan_asr_run(workspace / role, media, preset=preset,
-                            **({"qwen_timestamps": aligner_ready} if role == "secondary" else {}))
+        qwen_secondary = role == "secondary" and preset.startswith("qwen3-asr-")
+        plan = plan_asr_run(workspace / role, media, preset=preset, language=run_language,
+                            **({"qwen_timestamps": aligner_ready} if qwen_secondary else {}))
         run = run_asr_plan(plan["plan_path"], execute=True, normalize=True, resume=True, timeout_seconds=timeout_seconds)
-        if role == 'secondary' and recover_failed_windows and run.get('status') in {'degraded', 'failed'}:
+        def record_secondary_native_crash(crash_info: dict[str, Any], *, from_recovery: bool = False) -> None:
+            stage_payload = {
+                "status": "failed",
+                "run_status": run.get("status"),
+                "plan_path": plan["plan_path"],
+                **crash_info,
+            }
+            result["stages"][role] = stage_payload
+            if not from_recovery:
+                result["stages"]["secondary_recovery"] = {
+                    "status": "circuit_broken_native_crash",
+                    "ok": False,
+                    "circuit_broken": True,
+                    "reason": "native_crash_circuit_breaker",
+                    **crash_info,
+                }
+            result.update(crash_info)
+            save()
+
+        crash_info = inspect_asr_run_native_crash(run)
+        if role == "secondary" and crash_info["native_crash_detected"]:
+            record_secondary_native_crash(crash_info)
+            return None
+        if qwen_secondary and recover_failed_windows and run.get('status') in {'degraded', 'failed'}:
             raw_path = Path(run.get('raw_output_json') or run.get('expected_output_json') or '')
             raw = read_json(raw_path) if raw_path.is_file() else {}
             failures = raw.get('failed_chunks') or []
@@ -163,6 +203,10 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
                 # persisted per-window attempt ceiling, including healthy reuse.
                 run = run_asr_plan(plan['plan_path'], execute=True, normalize=True,
                     resume=True, timeout_seconds=timeout_seconds)
+                crash_info = inspect_asr_run_native_crash(run)
+                if crash_info["native_crash_detected"]:
+                    record_secondary_native_crash(crash_info)
+                    return None
                 raw_path = Path(run.get('raw_output_json') or run.get('expected_output_json') or '')
                 raw = read_json(raw_path) if raw_path.is_file() else {}
             failures = raw.get('failed_chunks') or []
@@ -176,10 +220,14 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
                 recovered = run_qwen_failed_window_recovery(recovery_plan, execute=True,
                     timeout_seconds=timeout_seconds)
                 result['stages']['secondary_recovery'] = recovered
+                recovery_crash = inspect_asr_run_native_crash(recovered)
+                if recovery_crash["native_crash_detected"]:
+                    record_secondary_native_crash(recovery_crash, from_recovery=True)
+                    return None
                 if recovered.get('status') == 'completed_composed_reference':
                     path = Path(recovered['path']).resolve()
                     result['stages'][role] = {'status': 'composed_reference', 'path': str(path),
-                        'sha256': sha256_file(path), 'preset': preset,
+                        'sha256': sha256_file(path), 'preset': preset, 'language': run_language,
                         'plan_path': plan['plan_path'], 'run_status': recovered['status'],
                         'single_run_execution_attested': False, 'timestamp_capability': timestamps,
                         'elapsed_seconds': round(time.perf_counter()-started, 3)}
@@ -191,6 +239,7 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
             return None
         path = Path(output).resolve()
         result["stages"][role] = {"status": "completed", "path": str(path), "sha256": sha256_file(path), "preset": preset,
+                                 "language": run_language,
                                  "plan_path": plan["plan_path"], "run_status": run["status"]}
         result["stages"][role]["elapsed_seconds"] = round(time.perf_counter() - started, 3)
         if role == "secondary":
@@ -206,7 +255,7 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
         previous = read_json(workspace / "state.json") if (workspace / "state.json").exists() else {}
         stage = "primary"
         try:
-            primary = full_run("primary", primary, primary_preset)
+            primary = full_run("primary", primary, primary_preset, language)
             result["primary_transcript"] = str(primary or "")
             if not primary:
                 result["status"] = "primary_failed" if execute else "primary_pending"
@@ -253,8 +302,26 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
             result["primary_review_audit"] = audit
             result["review_audit"] = audit
             stage = "secondary"
+            run_language = secondary_language if secondary_language != "auto" else language
+            if run_language == "auto":
+                run_language = recognized_language(primary)
+            selected = secondary_preset
+            if selected == "auto":
+                selected = ("faster-whisper" if run_language == "en" and secondary_timestamps == "auto"
+                            else "qwen3-asr-1.7b")
+            if selected.startswith("qwen3-asr-") and not secondary:
+                aligner = _local_qwen_aligner_path() or "Qwen/Qwen3-ForcedAligner-0.6B"
+                aligner_ready = (_model_ready(preset="qwen3-forced-aligner", model=aligner).get("ready") is True
+                                 if secondary_timestamps == "auto" else secondary_timestamps == "required")
+            timestamps = {
+                "requested": secondary_timestamps,
+                "use_forced_aligner": aligner_ready,
+                "precision": ("supplied" if secondary else "native_segments" if selected == "faster-whisper"
+                              else "forced_alignment" if aligner_ready else "audio_window_only"),
+            }
+            result["secondary_route"] = {"preset": selected, "language": run_language, "timestamps": timestamps}
             if mode == "important" or secondary:
-                secondary = full_run("secondary", secondary, secondary_preset)
+                secondary = full_run("secondary", secondary, selected, run_language)
             else:
                 selection = daily_windows(cues, audit["independent_risk_windows"], limit=max_windows)
                 result["targeted_selection"] = selection
@@ -270,9 +337,21 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
                     plan_path = target_root / "selection.json"
                     write_json(plan_path, {"retry_plan": selection, "source_media": inputs["media"]})
                     run = run_local_targeted_asr_evidence(target_root, media_path=media, input_plan=plan_path,
-                        preset=secondary_preset, execute=True, timeout_seconds=timeout_seconds, allow_cpu=allow_cpu,
+                        preset=selected, language=run_language, execute=True, timeout_seconds=timeout_seconds, allow_cpu=allow_cpu,
                         qwen_timestamps=aligner_ready)
-                    result["stages"]["secondary"] = {"status": run["status"], "artifacts": run.get("artifacts", {})}
+                    secondary_stage = {"status": run["status"], "artifacts": run.get("artifacts", {})}
+                    targeted_crash = inspect_asr_run_native_crash(run)
+                    if targeted_crash["native_crash_detected"]:
+                        secondary_stage.update(targeted_crash)
+                        result["stages"]["secondary_recovery"] = {
+                            "status": "circuit_broken_native_crash",
+                            "ok": False,
+                            "circuit_broken": True,
+                            "reason": "native_crash_circuit_breaker",
+                            **targeted_crash,
+                        }
+                        result.update(targeted_crash)
+                    result["stages"]["secondary"] = secondary_stage
                     if run.get("status") == "completed":
                         secondary = Path(run["artifacts"]["evidence_json"])
             result["secondary_transcript"] = str(secondary or "")
@@ -293,7 +372,17 @@ def run_dual_asr_workflow(bundle_dir: str | Path, *, media_path: str | Path | No
             if result.get("targeted_selection", {}).get("remaining_windows"):
                 result["status"] = "targeted_review_partial"
             result["ok"] = result["status"] != "targeted_review_partial"
-            return save()
+            save()
+            if write and result["ok"] and inputs["secondary"]:
+                pack_path = root / "asr-consensus-adjudication-pack.json"
+                todo_path = root / "asr-consensus-adjudication.todo.json"
+                if pack_path.exists() or todo_path.exists():
+                    # Never replace a user's pending or completed adjudication through a fresh comparison.
+                    return {**result, "adjudication_pack": {"status": "existing_preserved", "path": str(pack_path)}}
+                pack = build_asr_diff_adjudication(root)
+                # The pack binds the durable review hash, so do not rewrite the review after packing it.
+                return {**result, "adjudication_pack": {"status": pack["status"], "path": str(pack_path)}}
+            return result
         except (OSError, ValueError, RuntimeError) as exc:
             result.update(status=f"{stage}_failed", error=str(exc), ok=False)
             return save()

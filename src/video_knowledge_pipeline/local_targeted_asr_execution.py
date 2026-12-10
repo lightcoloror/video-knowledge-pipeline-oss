@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Any
 
-from .asr_execution import run_asr_plan
+from .asr_execution import inspect_asr_run_native_crash, run_asr_plan
 from .asr_local_targeted_evidence import build_local_targeted_asr_evidence
 from .asr_retry_snippets import prepare_asr_retry_snippets
 from .asr_runner import plan_asr_run
@@ -206,7 +206,19 @@ def run_local_targeted_asr_evidence(
             run_row["error"] = str(run.get("stderr") or run.get("status") or "local_asr_failed")
             diagnostic = _runner_failure(run)
             run_row.update(diagnostic)
+            crash_info = inspect_asr_run_native_crash(run)
+            if crash_info["native_crash_detected"]:
+                run_row.update(crash_info)
             result["failed_runs"].append(run_row)
+            if crash_info["native_crash_detected"]:
+                result.update(crash_info)
+                result["circuit_broken"] = True
+                result["not_run"] = [
+                    {"retry_id": str(row.get("retry_id") or ""),
+                     "reason": "native_crash_circuit_breaker"}
+                    for row in completed_artifacts[position + 1:]
+                ]
+                break
             if diagnostic.get("error_code") in {"qwen3_asr_model_not_ready", "qwen3_aligner_not_ready"}:
                 result["not_run"] = [
                     {"retry_id": str(row.get("retry_id") or ""),

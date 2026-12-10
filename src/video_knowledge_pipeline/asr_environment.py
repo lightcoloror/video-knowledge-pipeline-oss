@@ -209,13 +209,18 @@ def asr_environment_status(
 
 
 def _default_env_dir(root: Path) -> Path:
-    conda_dir = root / ".conda-lecture-asr"
-    venv_dir = root / ".venv-lecture-asr"
-    if _managed_python(conda_dir).exists():
-        return conda_dir
-    if _managed_python(venv_dir).exists():
-        return venv_dir
-    return conda_dir
+    from .path_defaults import workspace_root
+
+    candidates = [
+        root / ".conda-lecture-asr",
+        root / ".venv-lecture-asr",
+        workspace_root() / "video-knowledge-pipeline" / ".conda-lecture-asr",
+        workspace_root() / "video-knowledge-pipeline" / ".venv-lecture-asr",
+    ]
+    for env_dir in candidates:
+        if _managed_python(env_dir).exists():
+            return env_dir
+    return root / ".conda-lecture-asr"
 
 
 def render_asr_environment_markdown(result: dict[str, Any]) -> str:

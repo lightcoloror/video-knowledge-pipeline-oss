@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import argparse
+import json
 import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 from .models import now_iso
-from .path_defaults import tool_source_review_root
+from .path_defaults import local_tools_root, tool_source_review_root
 from .storage import bundle_write_lock, read_json, write_json
 from .transcript import format_timestamp
 from .video import scene_change_timepoints
@@ -32,17 +36,28 @@ def pyscenedetect_timepoints(
     effective_threshold = float(threshold if threshold is not None else (3.0 if detector_name == "adaptive" else 27.0))
     source = Path(source_root).expanduser().resolve() if source_root else _source_root()
     try:
-        api = _load_pyscenedetect(source)
-        video = api["open_video"](str(media))
-        manager = api["SceneManager"]()
-        detector_instance = (
-            api["AdaptiveDetector"](adaptive_threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
-            if detector_name == "adaptive"
-            else api["ContentDetector"](threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
-        )
-        manager.add_detector(detector_instance)
-        manager.detect_scenes(video=video, show_progress=False)
-        _, points = _normalise_scene_list(manager.get_scene_list(start_in_scene=True), max_points=max_points)
+        try:
+            api = _load_pyscenedetect(source)
+            video = api["open_video"](str(media))
+            manager = api["SceneManager"]()
+            detector_instance = (
+                api["AdaptiveDetector"](adaptive_threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
+                if detector_name == "adaptive"
+                else api["ContentDetector"](threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
+            )
+            manager.add_detector(detector_instance)
+            manager.detect_scenes(video=video, show_progress=False)
+            _, points = _normalise_scene_list(manager.get_scene_list(start_in_scene=True), max_points=max_points)
+            worker_used = ""
+        except ImportError:
+            _, points, worker_used = _run_pyscenedetect_worker(
+                media,
+                detector_name=detector_name,
+                effective_threshold=effective_threshold,
+                min_scene_len=min_scene_len,
+                max_points=max_points,
+                source_root=source,
+            )
         return (
             [(float(row["seconds"]), "pyscenedetect_scene_boundary") for row in points],
             {
@@ -50,6 +65,7 @@ def pyscenedetect_timepoints(
                 "detector": detector_name,
                 "threshold": effective_threshold,
                 "boundary_count": len(points),
+                "worker_python": worker_used,
                 "fallback_reason": "",
             },
         )
@@ -97,18 +113,29 @@ def run_scene_detection(
     fallback_reason = ""
     scenes: list[dict[str, Any]] = []
     points: list[dict[str, Any]] = []
+    worker_python = ""
     try:
-        api = _load_pyscenedetect(source)
-        video = api["open_video"](str(media))
-        manager = api["SceneManager"]()
-        if detector_name == "adaptive":
-            detector_instance = api["AdaptiveDetector"](adaptive_threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
-        else:
-            detector_instance = api["ContentDetector"](threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
-        manager.add_detector(detector_instance)
-        manager.detect_scenes(video=video, show_progress=False)
-        scene_list = manager.get_scene_list(start_in_scene=True)
-        scenes, points = _normalise_scene_list(scene_list, max_points=max_points)
+        try:
+            api = _load_pyscenedetect(source)
+            video = api["open_video"](str(media))
+            manager = api["SceneManager"]()
+            if detector_name == "adaptive":
+                detector_instance = api["AdaptiveDetector"](adaptive_threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
+            else:
+                detector_instance = api["ContentDetector"](threshold=effective_threshold, min_scene_len=max(1, int(min_scene_len)))
+            manager.add_detector(detector_instance)
+            manager.detect_scenes(video=video, show_progress=False)
+            scene_list = manager.get_scene_list(start_in_scene=True)
+            scenes, points = _normalise_scene_list(scene_list, max_points=max_points)
+        except ImportError:
+            scenes, points, worker_python = _run_pyscenedetect_worker(
+                media,
+                detector_name=detector_name,
+                effective_threshold=effective_threshold,
+                min_scene_len=min_scene_len,
+                max_points=max_points,
+                source_root=source,
+            )
     except Exception as exc:
         if not allow_fallback:
             raise RuntimeError(
@@ -139,6 +166,7 @@ def run_scene_detection(
         "min_scene_len": max(1, int(min_scene_len)),
         "max_points": max(0, int(max_points)),
         "source_root": str(source) if source else "",
+        "worker_python": worker_python,
         "fallback_reason": fallback_reason,
         "scene_count": len(scenes),
         "boundary_count": len(points),
@@ -292,3 +320,138 @@ def _render_markdown(result: dict[str, Any]) -> str:
     for row in result.get("boundaries") or []:
         lines.append(f"| {row.get('index')} | {row.get('time')} | {row.get('reason')} |")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _probe_pyscenedetect_python(python_exec: Path, source_root: Path | None) -> bool:
+    if not python_exec.is_file():
+        return False
+    prefix = f"import sys; sys.path.insert(0, {str(source_root)!r}); " if source_root else ""
+    code = (
+        prefix
+        + "import cv2; from scenedetect import SceneManager, open_video; "
+        + "from scenedetect.detectors import AdaptiveDetector, ContentDetector"
+    )
+    try:
+        completed = subprocess.run(
+            [str(python_exec), "-c", code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        return completed.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_pyscenedetect_python(source_root: Path | None) -> Path | None:
+    env_py = str(os.environ.get("VKP_PYSCENEDETECT_PYTHON") or "").strip()
+    if env_py:
+        p = Path(env_py).expanduser().resolve()
+        if p.is_file():
+            return p
+    tools = local_tools_root()
+    candidates = [
+        tools / "mineru-venv" / "Scripts" / "python.exe",
+        tools / "rapidocr-gpu-venv" / "Scripts" / "python.exe",
+        tools / "ram-plus-venv" / "Scripts" / "python.exe",
+        tools / "mineru-venv" / "bin" / "python",
+        tools / "rapidocr-gpu-venv" / "bin" / "python",
+    ]
+    for candidate in candidates:
+        if _probe_pyscenedetect_python(candidate, source_root):
+            return candidate.resolve()
+    return None
+
+
+def _run_pyscenedetect_worker(
+    media: Path,
+    *,
+    detector_name: str,
+    effective_threshold: float,
+    min_scene_len: int,
+    max_points: int,
+    source_root: Path | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    worker_py = _resolve_pyscenedetect_python(source_root)
+    if worker_py is None:
+        raise ImportError("PySceneDetect / cv2 runtime not found in current interpreter or local tool venvs")
+    src_root = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    with tempfile.TemporaryDirectory(prefix="vkp-scene-worker-") as tmp_dir:
+        in_file = Path(tmp_dir) / "scene-worker-input.json"
+        out_file = Path(tmp_dir) / "scene-worker-output.json"
+        in_file.write_text(
+            json.dumps(
+                {
+                    "media_path": str(media),
+                    "detector_name": detector_name,
+                    "effective_threshold": float(effective_threshold),
+                    "min_scene_len": max(1, int(min_scene_len)),
+                    "max_points": max(0, int(max_points)),
+                    "source_root": str(source_root) if source_root else "",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cmd = [
+            str(worker_py),
+            "-m",
+            "video_knowledge_pipeline.scene_detection_adapter",
+            "--scene-worker-input",
+            str(in_file),
+            "--scene-worker-output",
+            str(out_file),
+        ]
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+        if completed.returncode != 0 or not out_file.is_file():
+            detail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()[-1000:]
+            raise RuntimeError(f"pyscenedetect_worker_failed (rc={completed.returncode}): {detail}")
+        payload = json.loads(out_file.read_text(encoding="utf-8"))
+        return list(payload.get("scenes") or []), list(payload.get("boundaries") or []), str(worker_py)
+
+
+def _scene_worker_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="vkp-pyscenedetect-worker")
+    parser.add_argument("--scene-worker-input", required=True)
+    parser.add_argument("--scene-worker-output", required=True)
+    args = parser.parse_args(argv)
+    req = json.loads(Path(args.scene_worker_input).read_text(encoding="utf-8"))
+    source = Path(req["source_root"]).resolve() if req.get("source_root") else _source_root()
+    api = _load_pyscenedetect(source)
+    video = api["open_video"](str(req["media_path"]))
+    manager = api["SceneManager"]()
+    detector_name = str(req.get("detector_name") or "adaptive")
+    threshold = float(req.get("effective_threshold") or (3.0 if detector_name == "adaptive" else 27.0))
+    min_scene_len = max(1, int(req.get("min_scene_len") or 15))
+    detector_instance = (
+        api["AdaptiveDetector"](adaptive_threshold=threshold, min_scene_len=min_scene_len)
+        if detector_name == "adaptive"
+        else api["ContentDetector"](threshold=threshold, min_scene_len=min_scene_len)
+    )
+    manager.add_detector(detector_instance)
+    manager.detect_scenes(video=video, show_progress=False)
+    scenes, points = _normalise_scene_list(
+        manager.get_scene_list(start_in_scene=True),
+        max_points=max(0, int(req.get("max_points") or 300)),
+    )
+    Path(args.scene_worker_output).write_text(
+        json.dumps({"ok": True, "scenes": scenes, "boundaries": points}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_scene_worker_main())

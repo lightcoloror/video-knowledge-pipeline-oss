@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import time
 import traceback
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .media_tools import resolve_media_tool
+from .p0_accessible_guards import parse_sensevoice_rich_tags
 from .storage import write_json
 
 FUNASR_MODELSCOPE_ALIASES: dict[str, tuple[str, ...]] = {
@@ -182,6 +184,7 @@ def run_funasr(
             "sentence_timestamp": True,
             "output_timestamp": True,
             "return_time_stamps": True,
+            "return_raw_text": True,
         }
         if str(hotword or "").strip():
             generate_kwargs["hotword"] = str(hotword).strip()
@@ -199,7 +202,44 @@ def run_funasr(
             # vectors are biometric local evidence and are stripped from public
             # transcript/Bundle exports by the parent runner.
             generate_kwargs["return_spk_center"] = True
-        generated = asr_model.generate(**generate_kwargs)
+        captured_rich: list[dict[str, Any]] = []
+        is_sensevoice = provider == "sensevoice" or "sensevoice" in str(model or "").lower()
+        orig_model_infer = getattr(getattr(asr_model, "model", None), "inference", None) if is_sensevoice else None
+        if callable(orig_model_infer):
+            def _wrapped_sensevoice_inference(*args: Any, **kwargs: Any) -> Any:
+                out = orig_model_infer(*args, **kwargs)
+                try:
+                    batch_res = out[0] if isinstance(out, tuple) and out else out
+                    if isinstance(batch_res, list):
+                        for item in batch_res:
+                            if not isinstance(item, dict):
+                                continue
+                            raw_t = str(item.get("text") or "")
+                            if "<|" not in raw_t:
+                                continue
+                            parsed = parse_sensevoice_rich_tags(raw_t)
+                            if parsed["emotion"] or parsed["audio_events"] or parsed["language"]:
+                                captured_rich.append(
+                                    {
+                                        "language": parsed["language"],
+                                        "emotion": parsed["emotion"],
+                                        "audio_events": parsed["audio_events"],
+                                        "raw_tags": parsed["raw_tags"],
+                                        "clean_text": parsed["clean_text"][:160],
+                                    }
+                                )
+                except Exception:
+                    pass
+                return out
+
+            asr_model.model.inference = _wrapped_sensevoice_inference
+        try:
+            generated = asr_model.generate(**generate_kwargs)
+        finally:
+            if callable(orig_model_infer):
+                asr_model.model.inference = orig_model_infer
+        if captured_rich:
+            _attach_sensevoice_rich_tags(generated, captured_rich)
     except Exception as exc:  # pragma: no cover - optional model runtime.
         runtime_metrics = _finish_runtime_metrics(runtime_metrics_state)
         # Intent: make a failed optional model actionable from the parent chunk report.
@@ -249,6 +289,51 @@ def run_funasr(
     }
     write_json(output, payload)
     return {"ok": True, "error": "", "output_path": str(output), "records": _record_count(generated)}
+
+
+def _attach_sensevoice_rich_tags(generated: Any, captured_rich: list[dict[str, Any]]) -> None:
+    """Attach captured SenseVoice emotion/event tags back onto records and matching sentence_info rows."""
+    records = generated if isinstance(generated, list) else ([generated] if isinstance(generated, dict) else [])
+    if not records or not captured_rich:
+        return
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        record["sensevoice_rich_segments"] = captured_rich
+        si = record.get("sentence_info")
+        if isinstance(si, list) and si:
+            for srow in si:
+                if not isinstance(srow, dict):
+                    continue
+                stext = re.sub(r"[\W_]+", "", str(srow.get("text") or ""))
+                if not stext:
+                    continue
+                for cap in captured_rich:
+                    ctext = re.sub(r"[\W_]+", "", str(cap.get("clean_text") or ""))
+                    if not ctext:
+                        continue
+                    if stext[:12] in ctext or ctext[:12] in stext:
+                        if cap.get("emotion"):
+                            srow.setdefault("emotion", cap["emotion"])
+                        if cap.get("audio_events"):
+                            existing = list(srow.get("audio_events") or [])
+                            for ev in cap["audio_events"]:
+                                if ev not in existing:
+                                    existing.append(ev)
+                            srow["audio_events"] = existing
+                        if cap.get("language"):
+                            srow.setdefault("language", cap["language"])
+        else:
+            emos = [c["emotion"] for c in captured_rich if c.get("emotion") and c["emotion"] not in {"neutral", "emo_unknown"}]
+            evs: list[str] = []
+            for c in captured_rich:
+                for ev in c.get("audio_events") or []:
+                    if ev not in evs:
+                        evs.append(ev)
+            if emos and not record.get("emotion"):
+                record["emotion"] = emos[0]
+            if evs and not record.get("audio_events"):
+                record["audio_events"] = evs
 
 
 def _prepare_generated_output(

@@ -9,7 +9,7 @@ from pathlib import Path
 from .models import ClaimRecord, EvidenceRecord, ResearchProject, SourceRecord, SourceReview, dataclass_to_dict, new_id, now_iso, project_paths
 from .storage import append_jsonl, ensure_project_dirs, load_project, read_jsonl, save_project, write_json
 from .transcript import format_timestamp, parse_transcript, semantic_timepoints
-from .video import build_segments, extract_segment_frames, fixed_timepoints, merge_timepoints, probe_video
+from .video import build_segments, extract_segment_frames, fixed_timepoints, merge_timepoints, probe_video, safe_sampling_upper_bound
 from .scene_detection_adapter import pyscenedetect_timepoints
 
 
@@ -372,7 +372,18 @@ def add_video(
     cues = parse_transcript(transcript_path) if transcript_path else []
     sampling_plan = _frame_sampling_plan(metadata.duration_seconds, sample_interval, max_frames, sample_mode)
     sampling_plan["media_capability"] = media_capability
-    fixed_points = fixed_timepoints(metadata.duration_seconds, sampling_plan["effective_interval_seconds"], sampling_plan["fixed_budget"])
+    sampling_upper_bound = safe_sampling_upper_bound(
+        metadata.duration_seconds,
+        video_stream_duration=metadata.video_stream_duration_seconds,
+        format_duration=metadata.format_duration_seconds,
+    )
+    sampling_plan["sampling_upper_bound_seconds"] = sampling_upper_bound
+    fixed_points = fixed_timepoints(
+        metadata.duration_seconds,
+        sampling_plan["effective_interval_seconds"],
+        sampling_plan["fixed_budget"],
+        max_timestamp=sampling_upper_bound,
+    )
     extra_budget = max(0, sampling_plan["effective_max_frames"] - len(fixed_points))
     extra_points = []
     sampling_plan["scene_detection"] = {
@@ -392,14 +403,22 @@ def add_video(
     if extra_budget > 0:
         extra_points.extend(semantic_timepoints(cues, topic=topic, max_points=extra_budget))
     points = fixed_points + extra_points
-    merged = merge_timepoints(points, window_seconds=2.0, duration=metadata.duration_seconds, max_segments=sampling_plan["effective_max_frames"])
+    effective_duration = sampling_upper_bound if sampling_upper_bound is not None else metadata.duration_seconds
+    merged = merge_timepoints(points, window_seconds=2.0, duration=effective_duration, max_segments=sampling_plan["effective_max_frames"])
     sampling_plan["fixed_points"] = len(fixed_points)
     sampling_plan["extra_points"] = len(extra_points)
     sampling_plan["merged_segments"] = len(merged)
     segments = build_segments(video_id=metadata.id, duration=metadata.duration_seconds, timepoints=merged, cues=cues)
 
+    frame_warnings: list[str] = []
     if extract_frames:
-        extract_segment_frames(video_path, frame_dir, segments)
+        frame_warnings = extract_segment_frames(video_path, frame_dir, segments) or []
+        if frame_warnings:
+            skipped_segment_ids = [segment.id for segment in segments if not segment.frame_paths]
+            segments = [segment for segment in segments if segment.frame_paths]
+            sampling_plan["warnings"] = list(frame_warnings)
+            sampling_plan["skipped_tail_segment_ids"] = skipped_segment_ids
+            sampling_plan["extracted_segments"] = len(segments)
 
     write_json(video_dir / "metadata.json", dataclass_to_dict(metadata))
     write_json(video_dir / "sampling-plan.json", sampling_plan)
@@ -423,6 +442,7 @@ def add_video(
         "card_path": str(card_path),
         "graph_path": str(paths["graph"]),
         "segment_count": len(segments),
+        "warnings": list(frame_warnings),
     }
 
 

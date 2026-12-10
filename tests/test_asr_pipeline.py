@@ -701,7 +701,7 @@ def test_asr_smoke_execute_blocks_when_ffmpeg_missing(tmp_path: Path, monkeypatc
     assert Path(result["report_path"]).exists()
 
 
-def test_faster_whisper_python_runner_plan_prefers_gpu_defaults(tmp_path: Path, monkeypatch) -> None:
+def test_faster_whisper_python_runner_plan_defers_auto_device_to_ctranslate2(tmp_path: Path, monkeypatch) -> None:
     media = tmp_path / "lesson.mp4"
     media.write_bytes(b"fake video")
 
@@ -716,12 +716,12 @@ def test_faster_whisper_python_runner_plan_prefers_gpu_defaults(tmp_path: Path, 
     plan = plan_asr_run(tmp_path / "workspace", media, preset="faster-whisper", model="large-v3")
 
     assert plan["runner"] == "faster_whisper_python"
-    assert plan["local_asr_device"] == "cuda"
+    assert plan["local_asr_device"] == "auto"
     assert "video_knowledge_pipeline.faster_whisper_python_runner" in plan["command"]
     assert "--device" in plan["command"]
-    assert "cuda" in plan["command"]
+    assert plan["command"][plan["command"].index("--device") + 1] == "auto"
     assert "--compute-type" in plan["command"]
-    assert "float16" in plan["command"]
+    assert plan["command"][plan["command"].index("--compute-type") + 1] == "auto"
     assert "--vad-filter" in plan["command"]
 
 

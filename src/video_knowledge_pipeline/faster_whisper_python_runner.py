@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .cuda_runtime import asr_cuda_dll_dirs, ensure_windows_cuda_dll_dirs
 from .storage import write_json
 
 
@@ -50,19 +51,17 @@ def run_faster_whisper(
         _write(output, result)
         return result
     try:
+        if (device or "auto").strip().lower() != "cpu":
+            ensure_windows_cuda_dll_dirs(extra_dirs=asr_cuda_dll_dirs())
         from faster_whisper import WhisperModel  # type: ignore
-    except ImportError as exc:
-        result = {"ok": False, "error": f"import_failed: {exc}", "segments": []}
-        _write(output, result)
-        return result
 
-    try:
         selected_device = _select_device(device)
         selected_compute_type = _select_compute_type(compute_type, selected_device)
-        whisper_model = WhisperModel(model, device=selected_device, compute_type=selected_compute_type)
+        whisper_model = WhisperModel(model, device=selected_device, compute_type=selected_compute_type, local_files_only=True)
+        language_hint = (language or "").strip().lower()
         segments_iter, info = whisper_model.transcribe(
             str(media),
-            language=language or None,
+            language=None if language_hint in {"", "auto", "und"} else language_hint,
             vad_filter=vad_filter,
             condition_on_previous_text=False,
         )
@@ -88,6 +87,8 @@ def run_faster_whisper(
             "input": str(media),
             "segments": segments,
         }
+    except ImportError as exc:
+        result = {"ok": False, "error": f"import_failed: {exc}", "segments": []}
     except Exception as exc:
         result = {"ok": False, "error": f"transcribe_failed: {exc}", "segments": []}
     _write(output, result)
@@ -99,12 +100,11 @@ def _select_device(device: str) -> str:
     requested = str(device or "auto").strip().lower()
     if requested in {"cuda", "cpu"}:
         return requested
-    try:
-        import torch  # type: ignore
+    if requested != "auto":
+        raise ValueError("device must be auto, cuda or cpu")
+    import ctranslate2  # type: ignore
 
-        return "cuda" if bool(torch.cuda.is_available()) else "cpu"
-    except Exception:
-        return "cpu"
+    return "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
 
 
 def _select_compute_type(compute_type: str, selected_device: str) -> str:

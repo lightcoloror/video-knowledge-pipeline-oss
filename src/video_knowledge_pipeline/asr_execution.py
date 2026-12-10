@@ -26,6 +26,132 @@ from .storage import append_jsonl, ensure_project_dirs, read_json, read_jsonl, w
 
 ASR_SMOKE_SCHEMA = "lecture_asr_smoke.v1"
 
+_WINDOWS_NATIVE_CRASH_NAMES: dict[int, str] = {
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC0000094: "STATUS_INTEGER_DIVIDE_BY_ZERO",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC0000135: "STATUS_DLL_NOT_FOUND",
+    0xC0000142: "STATUS_DLL_INIT_FAILED",
+    0xC0000374: "STATUS_HEAP_CORRUPTION",
+    0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
+    0x80000003: "STATUS_BREAKPOINT",
+}
+_POSIX_FATAL_SIGNAL_NAMES: dict[int, str] = {
+    -4: "SIGILL",
+    -6: "SIGABRT",
+    -7: "SIGBUS",
+    -8: "SIGFPE",
+    -10: "SIGBUS",
+    -11: "SIGSEGV",
+}
+
+
+def classify_native_crash_exit_code(returncode: Any) -> dict[str, Any]:
+    """Classify Windows NTSTATUS / POSIX fatal native crash exit codes."""
+    if returncode is None or isinstance(returncode, bool):
+        return {
+            "native_crash_detected": False,
+            "crash_exit_code": None,
+            "crash_exit_code_unsigned": None,
+            "crash_exit_code_hex": "",
+            "crash_signal_name": "",
+            "degradation_recommendation": "",
+        }
+    try:
+        rc = int(returncode)
+    except (TypeError, ValueError):
+        return {
+            "native_crash_detected": False,
+            "crash_exit_code": None,
+            "crash_exit_code_unsigned": None,
+            "crash_exit_code_hex": "",
+            "crash_signal_name": "",
+            "degradation_recommendation": "",
+        }
+    if rc == 0:
+        return {
+            "native_crash_detected": False,
+            "crash_exit_code": None,
+            "crash_exit_code_unsigned": None,
+            "crash_exit_code_hex": "",
+            "crash_signal_name": "",
+            "degradation_recommendation": "",
+        }
+    unsigned = rc & 0xFFFFFFFF
+    is_win_crash = (unsigned in _WINDOWS_NATIVE_CRASH_NAMES) or (0xC0000000 <= unsigned <= 0xC0FFFFFF)
+    is_posix_crash = rc in _POSIX_FATAL_SIGNAL_NAMES
+    if not is_win_crash and not is_posix_crash:
+        return {
+            "native_crash_detected": False,
+            "crash_exit_code": None,
+            "crash_exit_code_unsigned": None,
+            "crash_exit_code_hex": "",
+            "crash_signal_name": "",
+            "degradation_recommendation": "",
+        }
+    signal_name = (
+        _WINDOWS_NATIVE_CRASH_NAMES.get(unsigned)
+        or _POSIX_FATAL_SIGNAL_NAMES.get(rc)
+        or ("WINDOWS_NTSTATUS_CRASH" if is_win_crash else "NATIVE_SIGNAL_CRASH")
+    )
+    hex_code = f"0x{unsigned:08X}" if is_win_crash else ""
+    code_label = f"{hex_code} ({signal_name})" if hex_code else signal_name
+    return {
+        "native_crash_detected": True,
+        "crash_exit_code": rc,
+        "crash_exit_code_unsigned": unsigned if is_win_crash else None,
+        "crash_exit_code_hex": hex_code,
+        "crash_signal_name": signal_name,
+        "degradation_recommendation": (
+            f"ASR subprocess aborted with native crash {code_label} (exit_code={rc}); "
+            "circuit-break secondary retries/window-recovery, keep primary SenseVoice transcript, "
+            "and downgrade secondary ASR (e.g. qwen3-asr-0.6b, --no-timestamps, CPU load before CUDA, or skip secondary)."
+        ),
+    }
+
+
+def inspect_asr_run_native_crash(run: dict[str, Any] | None) -> dict[str, Any]:
+    """Inspect a run_asr_plan or recovery result dictionary for a native child crash."""
+    if not isinstance(run, dict):
+        return classify_native_crash_exit_code(None)
+    nested_run = run.get("run") if isinstance(run.get("run"), dict) else None
+    candidates: list[Any] = [
+        run.get("crash_exit_code"),
+        run.get("returncode"),
+    ]
+    attempts = run.get("execution_attempts")
+    if isinstance(attempts, list) and attempts:
+        last_attempt = attempts[-1]
+        if isinstance(last_attempt, dict):
+            candidates.append(last_attempt.get("returncode"))
+    if nested_run is not None:
+        candidates.extend([nested_run.get("crash_exit_code"), nested_run.get("returncode")])
+        nested_attempts = nested_run.get("execution_attempts")
+        if isinstance(nested_attempts, list) and nested_attempts:
+            last_nested = nested_attempts[-1]
+            if isinstance(last_nested, dict):
+                candidates.append(last_nested.get("returncode"))
+    for candidate in candidates:
+        info = classify_native_crash_exit_code(candidate)
+        if info["native_crash_detected"]:
+            if isinstance(run.get("degradation_recommendation"), str) and run["degradation_recommendation"].strip():
+                info["degradation_recommendation"] = run["degradation_recommendation"]
+            return info
+    if run.get("native_crash_detected") is True:
+        return {
+            "native_crash_detected": True,
+            "crash_exit_code": run.get("crash_exit_code"),
+            "crash_exit_code_unsigned": run.get("crash_exit_code_unsigned"),
+            "crash_exit_code_hex": str(run.get("crash_exit_code_hex") or ""),
+            "crash_signal_name": str(run.get("crash_signal_name") or "NATIVE_CRASH"),
+            "degradation_recommendation": str(
+                run.get("degradation_recommendation")
+                or "Native crash detected in secondary ASR; circuit-break recovery and fall back to primary transcript."
+            ),
+        }
+    return classify_native_crash_exit_code(None)
+
 
 def asr_smoke(
     media_path: str | Path,
@@ -330,6 +456,9 @@ def run_asr_plan(
     )
     if len(execution_attempts) > 1:
         result["recovery"] = "cuda_oom_recovered" if completed.returncode == 0 else "cuda_oom_recovery_exhausted"
+    crash_info = classify_native_crash_exit_code(completed.returncode)
+    if crash_info["native_crash_detected"]:
+        result.update(crash_info)
     progress.emit(
         stage="collect_output",
         percent=85,
@@ -524,6 +653,8 @@ def _run_command_with_cuda_oom_recovery(
     command = _upgrade_funasr_command_to_chunked(command, asr_plan)
     completed = _run_command(command, cwd=cwd, timeout_seconds=timeout_seconds, pythonpath=pythonpath)
     attempts = [_execution_attempt("initial", command, completed)]
+    if classify_native_crash_exit_code(completed.returncode)["native_crash_detected"]:
+        return completed, attempts
     if not _should_recover_cuda_oom(asr_plan, command, completed):
         return completed, attempts
     gpu_retry = _oom_recovery_command(command, device="cuda")
@@ -690,6 +821,11 @@ def _write_asr_log(root: Path, result: dict[str, Any]) -> dict[str, Any]:
         ),
         "runtime_metrics": result.get("runtime_metrics", {}),
     }
+    if result.get("native_crash_detected"):
+        record["native_crash_detected"] = True
+        record["crash_exit_code"] = result.get("crash_exit_code")
+        record["crash_exit_code_hex"] = result.get("crash_exit_code_hex", "")
+        record["degradation_recommendation"] = result.get("degradation_recommendation", "")
     append_jsonl(log_path, [record])
     log = asr_run_log(root)
     report_path = _write_asr_run_report(result, record)

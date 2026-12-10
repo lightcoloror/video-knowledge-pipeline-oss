@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import importlib.util
 import math
+import os
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .file_hash import sha256_file
 from .models import now_iso
@@ -14,6 +18,51 @@ from .storage import write_json
 
 SCHEMA = "video_knowledge_pipeline.silero_vad_candidate.v1"
 SAMPLE_RATE_HZ = 16000
+DEFAULT_ONNX_INTRA_OP_THREADS = 4
+MAX_ONNX_INTRA_OP_THREADS = 8
+
+
+def resolve_onnx_intra_op_threads(onnx_threads: int | None = None) -> int:
+    """Resolve a bounded ONNX intra-op thread count to prevent Windows CPU-contention stalls."""
+    raw: Any = onnx_threads
+    if raw is None:
+        raw = os.environ.get("VKP_SILERO_ONNX_THREADS") or os.environ.get("OMP_NUM_THREADS")
+    try:
+        parsed = int(raw) if raw is not None and str(raw).strip() else DEFAULT_ONNX_INTRA_OP_THREADS
+    except (TypeError, ValueError):
+        parsed = DEFAULT_ONNX_INTRA_OP_THREADS
+    return max(1, min(MAX_ONNX_INTRA_OP_THREADS, parsed))
+
+
+@contextlib.contextmanager
+def _bounded_onnx_threads(num_threads: int) -> Iterator[None]:
+    """Bound OMP/ORT env vars and newly-created onnxruntime SessionOptions intra_op_num_threads."""
+    prev_env = {k: os.environ.get(k) for k in ("OMP_NUM_THREADS", "ORT_NUM_THREADS")}
+    os.environ["OMP_NUM_THREADS"] = str(num_threads)
+    os.environ["ORT_NUM_THREADS"] = str(num_threads)
+    ort_mod = sys.modules.get("onnxruntime")
+    orig_session_options = getattr(ort_mod, "SessionOptions", None) if ort_mod is not None else None
+    if ort_mod is not None and callable(orig_session_options):
+        def _patched_session_options(*args: Any, **kwargs: Any) -> Any:
+            opts = orig_session_options(*args, **kwargs)
+            try:
+                opts.intra_op_num_threads = num_threads
+                if getattr(opts, "inter_op_num_threads", 0) in {0, None} or getattr(opts, "inter_op_num_threads", 1) > 2:
+                    opts.inter_op_num_threads = 1
+            except Exception:
+                pass
+            return opts
+        setattr(ort_mod, "SessionOptions", _patched_session_options)
+    try:
+        yield
+    finally:
+        if ort_mod is not None and orig_session_options is not None:
+            setattr(ort_mod, "SessionOptions", orig_session_options)
+        for key, old_val in prev_env.items():
+            if old_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old_val
 
 
 def run_silero_vad_candidate(
@@ -26,6 +75,9 @@ def run_silero_vad_candidate(
     max_speech_duration_seconds: float | None = None,
     min_silence_duration_ms: int = 2000,
     speech_pad_ms: int = 400,
+    onnx_threads: int | None = None,
+    heartbeat_seconds: float = 60.0,
+    stage_timeout_warn_seconds: float = 120.0,
     execute: bool = False,
     write: bool = True,
 ) -> dict[str, Any]:
@@ -53,6 +105,7 @@ def run_silero_vad_candidate(
         "bytes": media.stat().st_size,
         "sha256": sha256_file(media),
     }
+    resolved_threads = resolve_onnx_intra_op_threads(onnx_threads)
     settings = {
         "threshold": float(threshold),
         "neg_threshold": float(neg_threshold) if neg_threshold is not None else None,
@@ -65,6 +118,7 @@ def run_silero_vad_candidate(
         "min_silence_duration_ms": int(min_silence_duration_ms),
         "speech_pad_ms": int(speech_pad_ms),
         "sample_rate_hz": SAMPLE_RATE_HZ,
+        "onnx_intra_op_threads": resolved_threads,
     }
     result: dict[str, Any] = {
         "schema": SCHEMA,
@@ -141,11 +195,41 @@ def run_silero_vad_candidate(
             min_silence_duration_ms=int(min_silence_duration_ms),
             speech_pad_ms=int(speech_pad_ms),
         )
-        raw_segments = get_speech_timestamps(
-            audio,
-            vad_options=options,
-            sampling_rate=SAMPLE_RATE_HZ,
-        )
+        t0 = time.monotonic()
+        stop_hb = threading.Event()
+        hb_interval = float(heartbeat_seconds or 0.0)
+        decoded_dur = round(len(audio) / SAMPLE_RATE_HZ, 2)
+
+        def _heartbeat_loop() -> None:
+            while not stop_hb.wait(hb_interval):
+                elapsed_now = round(time.monotonic() - t0, 1)
+                print(
+                    f"[silero_vad] still running: elapsed={elapsed_now}s audio_duration={decoded_dur}s onnx_threads={resolved_threads}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        hb_thread: threading.Thread | None = None
+        if hb_interval > 0:
+            hb_thread = threading.Thread(target=_heartbeat_loop, name="silero-vad-heartbeat", daemon=True)
+            hb_thread.start()
+        try:
+            with _bounded_onnx_threads(resolved_threads):
+                raw_segments = get_speech_timestamps(
+                    audio,
+                    vad_options=options,
+                    sampling_rate=SAMPLE_RATE_HZ,
+                )
+        finally:
+            stop_hb.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=0.5)
+        elapsed_sec = round(time.monotonic() - t0, 3)
+        warnings: list[str] = []
+        if stage_timeout_warn_seconds > 0 and elapsed_sec >= float(stage_timeout_warn_seconds):
+            warnings.append(
+                f"silero_vad_slow_stage: elapsed {elapsed_sec}s exceeded warning threshold {stage_timeout_warn_seconds}s"
+            )
         segments = _normalise_segments(raw_segments)
         if any(row['end_sample'] > len(audio) for row in segments):
             raise ValueError('Silero interval exceeds decoded audio length')
@@ -158,6 +242,8 @@ def run_silero_vad_candidate(
                 "model_assets": assets,
                 "decoded_sample_count": len(audio),
                 "decoded_duration_seconds": round(len(audio) / SAMPLE_RATE_HZ, 6),
+                "elapsed_seconds": elapsed_sec,
+                "warnings": warnings,
                 "updated_at": now_iso(),
             }
         )

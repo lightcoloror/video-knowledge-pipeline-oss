@@ -1,6 +1,26 @@
 $ErrorActionPreference = "Stop"
 $root = Resolve-Path (Join-Path $PSScriptRoot "..")
 
+function Invoke-VkpCliWithGate {
+    param(
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [string[]]$CliArgs = @()
+    )
+    $gatePy = [string]$env:VKP_HEAVY_MEDIA_GATE_SCRIPT
+    if ($gatePy) { $gatePy = $gatePy.Trim() }
+    if ($gatePy -and $env:SELF_MEDIA_HEAVY_GATE_ACTIVE -ne "1" -and (Test-Path -LiteralPath $gatePy -PathType Leaf)) {
+        $subcmd = if ($CliArgs.Count -gt 0) { [string]$CliArgs[0] } else { "" }
+        $gateArgs = @("-B", $gatePy, "run", "--tool", "vkp")
+        if ($subcmd) { $gateArgs += @("--subcommand", $subcmd) }
+        $gateArgs += @("--", $PythonExe, "-m", "video_knowledge_pipeline.cli")
+        $gateArgs += $CliArgs
+        & python @gateArgs
+        return $LASTEXITCODE
+    }
+    & $PythonExe -m video_knowledge_pipeline.cli @CliArgs
+    return $LASTEXITCODE
+}
+
 # The registry health probe must not pay the cost of loading or inspecting the
 # ASR/model stack.  Keep this dispatch before environment-file parsing and the
 # remote-destination allowlist; detailed capability diagnostics remain under
@@ -40,8 +60,8 @@ if ($args.Count -gt 0 -and $args[0] -in @("prepare-review-session", "transcript-
     $env:PYTHONPATH = Join-Path $root "src"
     $env:PYTHONIOENCODING = "utf-8"
     $env:PYTHONDONTWRITEBYTECODE = "1"
-    & $pythonCommand -m video_knowledge_pipeline.cli @args
-    exit $LASTEXITCODE
+    $exitCode = Invoke-VkpCliWithGate -PythonExe $pythonCommand -CliArgs $args
+    exit $exitCode
 }
 
 if ($args.Count -gt 0 -and $args[0] -eq "run-artifact-recovery") {
@@ -84,8 +104,7 @@ if ($args.Count -gt 0 -and $args[0] -in $offlineProjectCommands) {
     $env:PYTHONPATH = Join-Path $root "src"
     $env:PYTHONIOENCODING = "utf-8"
     $env:PYTHONDONTWRITEBYTECODE = "1"
-    & $pythonCommand -m video_knowledge_pipeline.cli @args
-    $exitCode = $LASTEXITCODE
+    $exitCode = Invoke-VkpCliWithGate -PythonExe $pythonCommand -CliArgs $args
     exit $exitCode
 }
 
@@ -145,6 +164,5 @@ if (-not $env:VKP_MODEL_CONNECTOR_ALLOWED_DESTINATIONS) {
             (@($destinationStatus.destinations) -join ",")
     }
 }
-& $pythonCommand -m video_knowledge_pipeline.cli @args
-$exitCode = $LASTEXITCODE
+$exitCode = Invoke-VkpCliWithGate -PythonExe $pythonCommand -CliArgs $args
 exit $exitCode

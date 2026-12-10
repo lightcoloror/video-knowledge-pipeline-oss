@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import csv
 import io
+import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -90,20 +93,27 @@ def run_ocr_backfill(
         # Checkpoint each frame. A killed process loses at most its active frame,
         # and every receipt precedes progression to the next frame.
         results = []
-        for candidate in candidates:
-            if engine == "rapidocr":
-                runner, batch = _run_rapidocr_candidates([candidate])
-            else:
-                runner, batch = _run_captiocr_candidates([candidate], language=language, captiocr_root=captiocr_root)
-            for result in batch:
+        if engine == "rapidocr" and candidates:
+            runner, batch = _run_rapidocr_candidates(candidates)
+            for candidate, result in zip(candidates, batch):
                 if not runner.get("available"):
                     result["executed"] = False
                 if apply_mode == "merge":
                     _backfill_ocr_results(root, manifest, timeline, [result], candidates=[candidate], apply_mode="merge", input_json=None)
                 record_ocr_result(root, timeline, result, engine=str(runner.get("name") or ""), language=language)
                 results.append(result)
-            if not runner.get("available"):
-                break
+        else:
+            for candidate in candidates:
+                runner, batch = _run_captiocr_candidates([candidate], language=language, captiocr_root=captiocr_root)
+                for result in batch:
+                    if not runner.get("available"):
+                        result["executed"] = False
+                    if apply_mode == "merge":
+                        _backfill_ocr_results(root, manifest, timeline, [result], candidates=[candidate], apply_mode="merge", input_json=None)
+                    record_ocr_result(root, timeline, result, engine=str(runner.get("name") or ""), language=language)
+                    results.append(result)
+                if not runner.get("available"):
+                    break
     else:
         results = [_candidate_result(candidate, executed=False, ok=False) for candidate in candidates]
 
@@ -653,6 +663,10 @@ def _run_rapidocr_candidates(candidates: list[dict[str, Any]]) -> tuple[dict[str
                         "block_count": len(blocks), "semantics": "engine_score_not_calibrated_factual_accuracy"}})
         return runner, output
     except Exception as exc:
+        if str(os.environ.get("VKP_RAPIDOCR_DISABLE_WORKER") or "").strip() not in {"1", "true", "yes"}:
+            worker_runner, worker_output = _run_rapidocr_worker_batch(candidates)
+            if worker_runner.get("available"):
+                return worker_runner, worker_output
         runner["error"] = f"rapidocr_offline_preflight_or_execution_failed: {exc}"
         return runner, [{**_candidate_result(row, executed=runner["available"], ok=False),
                          "stderr": runner["error"]} for row in candidates]
@@ -1539,3 +1553,211 @@ def _int_value(value: Any) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _probe_rapidocr_python(python_exec: Path) -> bool:
+    if not python_exec.is_file():
+        return False
+    try:
+        completed = subprocess.run(
+            [str(python_exec), "-c", "from rapidocr import RapidOCR"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        return completed.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_rapidocr_python() -> Path | None:
+    from .path_defaults import local_tools_root
+
+    env_py = str(os.environ.get("VKP_RAPIDOCR_PYTHON") or "").strip()
+    if env_py:
+        p = Path(env_py).expanduser().resolve()
+        if p.is_file():
+            return p
+    tools = local_tools_root()
+    candidates = [
+        tools / "rapidocr-gpu-venv" / "Scripts" / "python.exe",
+        tools / "ram-plus-venv" / "Scripts" / "python.exe",
+        tools / "rapidocr-gpu-venv" / "bin" / "python",
+        tools / "ram-plus-venv" / "bin" / "python",
+    ]
+    for candidate in candidates:
+        if _probe_rapidocr_python(candidate):
+            return candidate.resolve()
+    return None
+
+
+def _discover_rapidocr_cuda_dll_dirs() -> list[str]:
+    from .cuda_runtime import asr_cuda_dll_dirs
+    from .path_defaults import local_tools_root
+
+    tools = local_tools_root()
+    candidates = [
+        tools / "mineru-venv" / "Lib" / "site-packages" / "torch" / "lib",
+        *asr_cuda_dll_dirs(),
+        tools / "ram-plus-venv" / "Lib" / "site-packages" / "torch" / "lib",
+    ]
+    return [str(p.resolve()) for p in candidates if p.is_dir()]
+
+
+def _run_rapidocr_worker_batch(
+    candidates: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    worker_py = _resolve_rapidocr_python()
+    runner: dict[str, Any] = {
+        "name": "ebook_rapidocr",
+        "provider": "rapidocr_gpu_worker",
+        "available": False,
+        "device": "cuda",
+        "offline": True,
+        "worker_python": str(worker_py or ""),
+    }
+    if worker_py is None:
+        runner["error"] = "rapidocr_worker_python_not_found"
+        return runner, []
+    valid_paths = list(
+        dict.fromkeys(
+            str(Path(str(c.get("image_path") or "")).resolve())
+            for c in candidates
+            if str(c.get("image_path") or "").strip() and Path(str(c.get("image_path") or "")).is_file()
+        )
+    )
+    if not valid_paths:
+        runner["available"] = True
+        return runner, [
+            {**_candidate_result(c, executed=False, ok=False), "stderr": "image path does not exist"}
+            for c in candidates
+        ]
+    dll_dirs = _discover_rapidocr_cuda_dll_dirs()
+    src_root = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    if dll_dirs:
+        env["PATH"] = os.pathsep.join([*dll_dirs, env.get("PATH", "")])
+    with tempfile.TemporaryDirectory(prefix="vkp-rapidocr-worker-") as tmp_dir:
+        in_file = Path(tmp_dir) / "rapidocr-in.json"
+        out_file = Path(tmp_dir) / "rapidocr-out.json"
+        in_file.write_text(
+            json.dumps(
+                {
+                    "image_paths": valid_paths,
+                    "cuda_dll_dirs": dll_dirs,
+                    "prefer_cuda": True,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cmd = [
+            str(worker_py),
+            "-m",
+            "video_knowledge_pipeline.ocr_backfill",
+            "--rapidocr-worker-input",
+            str(in_file),
+            "--rapidocr-worker-output",
+            str(out_file),
+        ]
+        completed = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
+        if completed.returncode != 0 or not out_file.is_file():
+            detail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()[-1000:]
+            runner["error"] = f"rapidocr_worker_failed (rc={completed.returncode}): {detail}"
+            return runner, []
+        payload = json.loads(out_file.read_text(encoding="utf-8"))
+        by_path = payload.get("results") if isinstance(payload.get("results"), dict) else {}
+        runner["available"] = True
+        runner["device"] = str(payload.get("device") or "cuda")
+        output: list[dict[str, Any]] = []
+        for candidate in candidates:
+            raw_img = str(candidate.get("image_path") or "").strip()
+            img_path = Path(raw_img).resolve() if raw_img and Path(raw_img).is_file() else None
+            if img_path is None:
+                output.append({**_candidate_result(candidate, executed=False, ok=False), "stderr": "image path does not exist"})
+                continue
+            item = by_path.get(str(img_path)) or {}
+            blocks = list(item.get("blocks") or [])
+            low = [b for b in blocks if float(b.get("score") or 0.0) < 0.8]
+            output.append(
+                {
+                    **_candidate_result(candidate, executed=True, ok=bool(blocks) and not low),
+                    "text": "\n".join(str(b.get("text") or "") for b in blocks),
+                    "source": str(img_path),
+                    "ocr_blocks": blocks,
+                    "recognition_status": "suspicious" if low else ("text_available" if blocks else "empty"),
+                    "authoritative_observation": True,
+                    "ocr_confidence": {
+                        "minimum_block_score": 0.8,
+                        "low_confidence_block_count": len(low),
+                        "block_count": len(blocks),
+                        "semantics": "engine_score_not_calibrated_factual_accuracy",
+                    },
+                }
+            )
+        return runner, output
+
+
+def _rapidocr_worker_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="vkp-rapidocr-worker")
+    parser.add_argument("--rapidocr-worker-input", required=True)
+    parser.add_argument("--rapidocr-worker-output", required=True)
+    args = parser.parse_args(argv)
+    req = json.loads(Path(args.rapidocr_worker_input).read_text(encoding="utf-8"))
+    from .cuda_runtime import ensure_windows_cuda_dll_dirs
+    ensure_windows_cuda_dll_dirs(extra_dirs=req.get("cuda_dll_dirs") or [])
+    from rapidocr import RapidOCR
+
+    device_used = "cpu"
+    if req.get("prefer_cuda", True):
+        try:
+            engine = RapidOCR(params={"EngineConfig.onnxruntime.use_cuda": True})
+            device_used = "cuda"
+        except Exception:
+            engine = RapidOCR()
+            device_used = "cpu"
+    else:
+        engine = RapidOCR()
+
+    results: dict[str, dict[str, Any]] = {}
+    for raw_path in req.get("image_paths") or []:
+        res = engine(str(raw_path))
+        txts = list(getattr(res, "txts", None) or [])
+        scores = list(getattr(res, "scores", None) or [])
+        boxes_raw = getattr(res, "boxes", None)
+        boxes = boxes_raw.tolist() if hasattr(boxes_raw, "tolist") else list(boxes_raw or [])
+        from .p0_accessible_guards import polygon_to_axis_bbox
+
+        blocks: list[dict[str, Any]] = []
+        for idx, txt in enumerate(txts):
+            text_clean = str(txt or "").strip()
+            if not text_clean:
+                continue
+            score = round(float(scores[idx]), 4) if idx < len(scores) else 0.0
+            box = boxes[idx] if idx < len(boxes) else []
+            bbox = polygon_to_axis_bbox(box)
+            block_item: dict[str, Any] = {"text": text_clean, "score": score, "box": box}
+            if bbox is not None:
+                block_item["bbox"] = bbox
+            blocks.append(block_item)
+        results[str(raw_path)] = {"blocks": blocks}
+    Path(args.rapidocr_worker_output).write_text(
+        json.dumps({"ok": True, "device": device_used, "count": len(results), "results": results}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_rapidocr_worker_main())

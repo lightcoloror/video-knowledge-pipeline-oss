@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from pathlib import Path
 KNOWN_FFMPEG_DIRS = (
     Path.home() / "AppData/Roaming/TRAE SOLO CN/ModularData/ai-agent/vm/tools/app/ffmpeg",
 )
+KNOWN_JIANYING_ROOTS: tuple[Path, ...] = ()
 KNOWN_TESSERACT_DIRS = (
     Path.home() / "AppData/Roaming/TRAE SOLO CN/ModularData/ai-agent/vm/tools/app/tesseract",
 )
@@ -35,6 +37,13 @@ def resolve_media_tool(name: str) -> str:
                 return str(candidate.resolve())
 
     return shutil.which(normalized) or ""
+
+
+def require_ffmpeg() -> str:
+    resolved = resolve_media_tool("ffmpeg")
+    if not resolved:
+        raise FileNotFoundError("ffmpeg executable not found; set FFMPEG_BINARY or LECTURE_FFMPEG_DIR")
+    return resolved
 
 
 def media_tool_env() -> dict[str, str]:
@@ -85,6 +94,19 @@ def _candidate_dirs() -> list[Path]:
     if env_dir:
         values.append(Path(env_dir).expanduser())
     values.extend(KNOWN_FFMPEG_DIRS)
+    if os.name == "nt":
+        env_roots = [
+            Path(p.strip()).expanduser()
+            for p in os.environ.get("LECTURE_FFMPEG_VERSIONED_ROOTS", "").split(os.pathsep)
+            if p.strip()
+        ]
+        for root in (*env_roots, *KNOWN_JIANYING_ROOTS):
+            values.append(root)
+            try:
+                versions = [p for p in root.iterdir() if p.is_dir() and re.fullmatch(r"\d+(?:\.\d+)+", p.name)]
+            except OSError:
+                continue
+            values.extend(sorted(versions, key=lambda p: tuple(map(int, p.name.split("."))), reverse=True))
     return values
 
 

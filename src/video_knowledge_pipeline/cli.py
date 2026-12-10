@@ -83,6 +83,8 @@ from .extractor_execution import extractor_run_log, run_extractor_plan
 from .external_capability_pack import build_external_capability_pack
 from .frame_recapture import run_frame_recapture_plan
 from .general_tagger_adapter import general_tagger_status, run_general_tagger
+from .funasr_diarization_hotword import run_funasr_diarization_hotword
+from .qwen3_forced_aligner_runner import run_bundle_forced_alignment
 from .temporal_tag_delta import apply_temporal_tag_delta_restore, run_temporal_tag_delta
 from .high_res_tile_plan import run_high_res_tile_plan
 from .tile_result_import_builder import build_tile_result_import
@@ -205,7 +207,18 @@ from .term_correction_impact import term_correction_impact_report
 from .term_correction_closure import run_term_correction_closure
 from .term_correction_status import term_correction_status
 from .term_resolution import resolve_terms
+from .asr_vad_dialect_guard import run_asr_vad_dialect_guard
+from .deictic_motion_roi import run_deictic_motion_roi
+from .final_grounded_summary import (
+    prepare_grounded_summary_handoff,
+    run_final_grounded_summary,
+    submit_grounded_summary,
+)
+from .local_full_pipeline import run_local_full_pipeline
 from .temporal_visual_analyzer import run_temporal_visual_analysis
+from .transient_burst_capture import run_transient_burst_capture
+from .visual_vlm_recovery import run_visual_vlm_recovery
+from .whisper_targeted_asr import run_whisper_targeted_asr
 from .text_llm_gateway import text_llm_provider_smoke
 from .timeline_alignment_audit import timeline_alignment_audit
 from .transcript_correction_pack import build_transcript_correction_pack
@@ -475,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
             args.bundle_dir, media_path=args.media_path or None,
             primary_transcript=args.primary_transcript or None, secondary_transcript=args.secondary_transcript or None,
             mode=args.mode, secondary_preset=args.secondary_preset, execute=args.execute,
+            language=args.language, secondary_language=args.secondary_language,
             secondary_timestamps=args.secondary_timestamps,
             speech_activity_json=args.speech_activity_json or None, diarization_json=args.diarization_json or None,
             timeout_seconds=args.timeout_seconds, max_windows=args.max_windows, allow_cpu=args.allow_cpu,
@@ -1537,6 +1551,142 @@ def main(argv: list[str] | None = None) -> int:
             indexes=_int_csv_arg(args.indexes),
             limit=args.limit,
             timeout_seconds=args.timeout_seconds,
+        )
+    elif args.command == "run-whisper-targeted-asr":
+        result = run_whisper_targeted_asr(
+            args.bundle_dir,
+            media_path=args.media_path or None,
+            model_path=args.model_path or None,
+            device=args.device,
+            compute_type=args.compute_type,
+            max_windows=args.max_windows,
+            write=not args.no_write,
+        )
+    elif args.command == "run-final-grounded-summary":
+        result = run_final_grounded_summary(
+            args.bundle_dir,
+            execute_llm=not args.plan_only,
+            allow_remote_llm=args.allow_remote_llm,
+            provider_config=_provider_config_arg(args.provider_config),
+            max_tokens=args.max_tokens,
+            summary_mode=args.summary_mode,
+            write=not args.no_write,
+        )
+    elif args.command == "prepare-grounded-summary-handoff":
+        result = prepare_grounded_summary_handoff(
+            args.bundle_dir,
+            write=not args.no_write,
+        )
+    elif args.command == "submit-grounded-summary":
+        result = submit_grounded_summary(
+            args.bundle_dir,
+            input_md_path=args.input_md or None,
+            handoff_id=args.handoff_id,
+            agent_name=args.agent_name,
+            model_id=args.model_id,
+            allow_overwrite=bool(getattr(args, "allow_overwrite", False)),
+            write=not args.no_write,
+        )
+    elif args.command == "run-local-full-pipeline":
+        result = run_local_full_pipeline(
+            args.media_path,
+            args.output_dir,
+            title=args.title,
+            page_metadata_json=args.page_metadata_json or None,
+            sample_interval=args.sample_interval,
+            max_frames=args.max_frames,
+            secondary_asr_preset=args.secondary_asr_preset,
+            language=args.language,
+            secondary_language=args.secondary_language,
+            whisper_model_path=args.whisper_model_path or None,
+            skip_dual_asr=args.skip_dual_asr,
+            skip_whisper=args.skip_whisper,
+            skip_vlm=args.skip_vlm,
+            skip_summary=args.skip_summary,
+            enable_ram_tagger=args.enable_ram_tagger,
+            enable_forced_aligner=args.enable_forced_aligner,
+            enable_scene_detection=args.enable_scene_detection,
+            enable_diarization_hotword=args.enable_diarization_hotword,
+            enable_vector_rag=args.enable_vector_rag,
+            ocr_engine=args.ocr_engine,
+            forced_aligner_language=args.forced_aligner_language,
+            reuse_existing=args.reuse_existing,
+            phase=args.phase,
+            provider_config=_provider_config_arg(args.provider_config),
+            summary_mode=args.summary_mode,
+        )
+    elif args.command == "run-diarization-hotword":
+        result = run_funasr_diarization_hotword(
+            args.bundle_dir,
+            media_path=args.media_path or None,
+            hotwords=_csv_arg(args.hotwords) if args.hotwords else None,
+            auto_harvest_hotwords=not args.no_auto_hotwords,
+            enable_diarization=not args.no_diarization,
+            preset_speaker_count=args.preset_speaker_count,
+            speaker_merge_threshold=args.speaker_merge_threshold,
+            device=args.device,
+            python_executable=args.python_executable or None,
+            write=not args.no_write,
+        )
+    elif args.command == "run-forced-aligner":
+        result = run_bundle_forced_alignment(
+            args.bundle_dir,
+            media_path=args.media_path or None,
+            transcript_path=args.transcript_path or None,
+            model=args.model or None,
+            language=args.language,
+            device=args.device,
+            chunk_seconds=args.chunk_seconds,
+            python_executable=args.python_executable or None,
+            write=not args.no_write,
+        )
+    elif args.command == "run-transient-burst-capture":
+        result = run_transient_burst_capture(
+            args.bundle_dir,
+            media_path=args.media_path or None,
+            scan_fps=args.scan_fps,
+            min_peak_diff=args.min_peak_diff,
+            max_return_ratio=args.max_return_ratio,
+            min_changed_ratio=args.min_changed_ratio,
+            max_events=args.max_events,
+            only_uncovered=not args.include_covered,
+            execute_vlm=args.execute_vlm,
+            allow_remote_vlm=args.allow_remote_vlm,
+            provider_config=_provider_config_arg(args.provider_config),
+            max_tokens=args.max_tokens,
+            write=not args.no_write,
+        )
+    elif args.command == "run-visual-vlm-recovery":
+        result = run_visual_vlm_recovery(
+            args.bundle_dir,
+            include_routes=tuple(_csv_arg(args.include_routes) or ["document_visual", "mixed"]),
+            max_clusters=args.max_clusters,
+            execute_vlm=args.execute_vlm,
+            allow_remote_vlm=args.allow_remote_vlm,
+            provider_config=_provider_config_arg(args.provider_config),
+            max_tokens=args.max_tokens,
+            write=not args.no_write,
+        )
+    elif args.command == "run-asr-vad-dialect-guard":
+        result = run_asr_vad_dialect_guard(
+            args.bundle_dir,
+            media_path=args.media_path or None,
+            reuse_existing_vad=not args.force_vad,
+            write=not args.no_write,
+        )
+    elif args.command == "run-deictic-motion-roi":
+        result = run_deictic_motion_roi(
+            args.bundle_dir,
+            media_path=args.media_path or None,
+            sample_fps=args.sample_fps,
+            max_raw_frames=args.max_raw_frames,
+            max_vlm_frames=args.max_vlm_frames,
+            max_windows=args.max_windows,
+            execute_vlm=args.execute_vlm,
+            allow_remote_vlm=args.allow_remote_vlm,
+            provider_config=_provider_config_arg(args.provider_config),
+            max_tokens=args.max_tokens,
+            write=not args.no_write,
         )
     elif args.command == "run-temporal-visual-analysis":
         result = run_temporal_visual_analysis(
@@ -2761,7 +2911,27 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.command == "creator-report-status" and result.get("status") != "fresh":
         return 1
+    if args.command == "video-rag-search" and result.get("backend_status") == "invalid_embedding":
+        return 1
     if args.command == "silero-vad-candidate" and args.execute and result.get("status") != "completed":
+        return 1
+    if args.command == "run-local-full-pipeline" and (
+        result.get("status") not in {"completed", "awaiting_host_agent"}
+        or int(result.get("failed_stage_count") or 0) > 0
+        or result.get("ok") is False
+    ):
+        return 1
+    if args.command == "submit-grounded-summary":
+        sub_status = str(result.get("status") or "").lower()
+        if sub_status in {"blocked_stale_handoff", "blocked_missing_handoff", "audit_failed", "validation_failed"}:
+            return 2
+        if result.get("ok") is False:
+            return 1
+        return 0
+    if args.command in {"prepare-grounded-summary-handoff", "run-forced-aligner", "run-diarization-hotword", "run-final-grounded-summary"} and (
+        result.get("ok") is False
+        or str(result.get("status") or "").lower() in {"failed", "audit_failed", "error", "completed_with_errors"}
+    ):
         return 1
     return 0
 
@@ -3067,6 +3237,9 @@ def _mcp_callables() -> dict[str, Any]:
         "openclaw_video_ingest_vdo_handoff": ingest_vdo_handoff,
         "ingest_vdo_handoff": ingest_vdo_handoff,
         "vdo_handoff_plan": vdo_handoff_plan,
+        "run_final_grounded_summary": run_final_grounded_summary,
+        "prepare_grounded_summary_handoff": prepare_grounded_summary_handoff,
+        "submit_grounded_summary": submit_grounded_summary,
     }
     for name, func in list(mapping.items()):
         mapping[f"{name}_tool"] = func
@@ -4086,7 +4259,10 @@ def build_parser() -> argparse.ArgumentParser:
     dual.add_argument("--primary-transcript", default="")
     dual.add_argument("--secondary-transcript", default="")
     dual.add_argument("--mode", choices=["daily", "important"], default="important")
-    dual.add_argument("--secondary-preset", choices=["qwen3-asr-1.7b", "qwen3-asr-0.6b"], default="qwen3-asr-1.7b")
+    from .dual_asr_workflow import SECONDARY_PRESETS
+    dual.add_argument("--secondary-preset", choices=SECONDARY_PRESETS, default="qwen3-asr-1.7b")
+    dual.add_argument("--language", default="auto")
+    dual.add_argument("--secondary-language", default="auto")
     dual.add_argument("--secondary-timestamps", choices=["auto", "required", "window"], default="auto",
                       help="Separate local transcription from optional forced alignment; window output never claims word timing")
     dual.add_argument("--speech-activity-json", default="")
@@ -4604,6 +4780,164 @@ def build_parser() -> argparse.ArgumentParser:
     groups.add_argument("--indexes", help="Comma-separated timeline indexes to generate frame groups for")
     groups.add_argument("--limit", type=int)
     groups.add_argument("--timeout-seconds", type=int, default=60)
+
+    w_asr = sub.add_parser(
+        "run-whisper-targeted-asr",
+        help="Run local faster-whisper-large-v3 on targeted Cantonese/English/high-divergence conflict windows",
+    )
+    w_asr.add_argument("bundle_dir")
+    w_asr.add_argument("--media-path", default="")
+    w_asr.add_argument("--model-path", default="")
+    w_asr.add_argument("--device", default="cuda")
+    w_asr.add_argument("--compute-type", default="float16")
+    w_asr.add_argument("--max-windows", type=int, default=8)
+    w_asr.add_argument("--no-write", action="store_true")
+
+    fin_sum = sub.add_parser(
+        "run-final-grounded-summary",
+        help="Synthesize final evidence-grounded Markdown summary via local LLM or prepare a universal Host-Agent handoff",
+    )
+    fin_sum.add_argument("bundle_dir")
+    fin_sum.add_argument("--plan-only", action="store_true")
+    fin_sum.add_argument("--allow-remote-llm", action="store_true")
+    fin_sum.add_argument("--provider-config")
+    fin_sum.add_argument("--max-tokens", type=int, default=2800)
+    fin_sum.add_argument("--summary-mode", choices=["local-llm", "host-agent"], default="local-llm")
+    fin_sum.add_argument("--no-write", action="store_true")
+
+    prep_handoff = sub.add_parser(
+        "prepare-grounded-summary-handoff",
+        help="Export a hash-bound 7-layer evidence packet for ANY calling AI Agent (Host-Agent mode)",
+    )
+    prep_handoff.add_argument("bundle_dir")
+    prep_handoff.add_argument("--no-write", action="store_true")
+
+    sub_handoff = sub.add_parser(
+        "submit-grounded-summary",
+        help="Validate and finalize a Host-Agent grounded summary with freshness and anti-injection audits",
+    )
+    sub_handoff.add_argument("bundle_dir")
+    sub_handoff.add_argument("--input-md", default="", help="Path to Markdown draft written by the Host AI Agent")
+    sub_handoff.add_argument("--handoff-id", default="", help="Required evidence SHA-256 handoff_id issued by prepare-grounded-summary-handoff")
+    sub_handoff.add_argument("--agent-name", default="host_agent", help="Calling AI Agent name (e.g. Codex, Antigravity, Claude Code)")
+    sub_handoff.add_argument("--model-id", default="unknown", help="Host Agent model identifier (e.g. gpt-6-luna)")
+    sub_handoff.add_argument("--allow-overwrite", action="store_true", help="Explicitly allow replacing an existing completed formal summary for the same handoff_id")
+    sub_handoff.add_argument("--no-write", action="store_true")
+
+    full_pipe = sub.add_parser(
+        "run-local-full-pipeline",
+        help="One-command local zero-paid end-to-end VKP pipeline (ASR + Dual-ASR + Whisper + VAD + Burst + VLM + Deictic ROI + Final Summary)",
+    )
+    full_pipe.add_argument("media_path")
+    full_pipe.add_argument("output_dir")
+    full_pipe.add_argument("--title", default="")
+    full_pipe.add_argument("--page-metadata-json", default="")
+    full_pipe.add_argument("--sample-interval", type=float, default=5.0)
+    full_pipe.add_argument("--max-frames", type=int, default=120)
+    full_pipe.add_argument("--secondary-asr-preset", "--secondary-preset", choices=SECONDARY_PRESETS, default="auto")
+    full_pipe.add_argument("--language", default="auto")
+    full_pipe.add_argument("--secondary-language", default="auto")
+    full_pipe.add_argument("--whisper-model-path", default="")
+    full_pipe.add_argument("--skip-dual-asr", action="store_true")
+    full_pipe.add_argument("--skip-whisper", action="store_true")
+    full_pipe.add_argument("--skip-vlm", action="store_true")
+    full_pipe.add_argument("--skip-summary", action="store_true")
+    full_pipe.add_argument("--enable-ram-tagger", action="store_true", help="Run local RAM++ open-set bilingual tagging (CUDA worker)")
+    full_pipe.add_argument("--enable-forced-aligner", action="store_true", help="Run local Qwen3-ForcedAligner-0.6B word-level alignment (CUDA worker)")
+    full_pipe.add_argument("--enable-scene-detection", action="store_true", help="Run local PySceneDetect adaptive shot boundary detection (OpenCV worker)")
+    full_pipe.add_argument("--enable-diarization-hotword", action="store_true", help="Run local FunASR Contextual Paraformer (hotword) + CAM++ speaker diarization")
+    full_pipe.add_argument("--enable-vector-rag", action="store_true", help="Build local VideoRAG semantic vector index (all-MiniLM-L6-v2)")
+    full_pipe.add_argument("--ocr-engine", choices=["rapidocr", "auto"], default="rapidocr", help="Baseline OCR engine (default: rapidocr GPU worker with Tesseract fallback)")
+    full_pipe.add_argument("--forced-aligner-language", default="", help="Override the primary language for optional forced alignment")
+    full_pipe.add_argument("--phase", choices=["all", "preprocess", "vlm"], default="all", help="Two-phase VRAM separation: preprocess (PyTorch/ONNX) then vlm (LM Studio)")
+    full_pipe.add_argument("--summary-mode", choices=["local-llm", "host-agent"], default="local-llm", help="Final grounded summary generator: local-llm (default, zero-exfiltration) or host-agent (universal handoff)")
+
+    dh_cmd = sub.add_parser(
+        "run-diarization-hotword",
+        help="Run local FunASR Contextual Paraformer (evidence-derived hotwords) + CAM++ speaker diarization",
+    )
+    dh_cmd.add_argument("bundle_dir")
+    dh_cmd.add_argument("--media-path", default="")
+    dh_cmd.add_argument("--hotwords", default="", help="Comma-separated extra hotwords")
+    dh_cmd.add_argument("--no-auto-hotwords", action="store_true")
+    dh_cmd.add_argument("--no-diarization", action="store_true")
+    dh_cmd.add_argument("--preset-speaker-count", type=int, default=None)
+    dh_cmd.add_argument("--speaker-merge-threshold", type=float, default=None)
+    dh_cmd.add_argument("--device", choices=["auto", "cuda", "cpu"], default="cuda")
+    dh_cmd.add_argument("--python-executable", default="")
+    dh_cmd.add_argument("--no-write", action="store_true")
+    full_pipe.add_argument("--reuse-existing", action="store_true")
+    full_pipe.add_argument("--provider-config")
+
+    fa_cmd = sub.add_parser(
+        "run-forced-aligner",
+        help="Run local Qwen3-ForcedAligner-0.6B on a VKP bundle to produce word-level timestamps",
+    )
+    fa_cmd.add_argument("bundle_dir")
+    fa_cmd.add_argument("--media-path", default="")
+    fa_cmd.add_argument("--transcript-path", default="")
+    fa_cmd.add_argument("--model", default="")
+    fa_cmd.add_argument("--language", default="Chinese")
+    fa_cmd.add_argument("--device", choices=["auto", "cuda", "cpu"], default="cuda")
+    fa_cmd.add_argument("--chunk-seconds", type=int, default=300)
+    fa_cmd.add_argument("--python-executable", default="")
+    fa_cmd.add_argument("--no-write", action="store_true")
+
+    burst_cap = sub.add_parser(
+        "run-transient-burst-capture",
+        help="Scan video at 2fps for A-B-A transient flash overlays missed by fixed sampling and optionally run local VLM",
+    )
+    burst_cap.add_argument("bundle_dir")
+    burst_cap.add_argument("--media-path", default="")
+    burst_cap.add_argument("--scan-fps", type=float, default=2.0)
+    burst_cap.add_argument("--min-peak-diff", type=float, default=8.0)
+    burst_cap.add_argument("--max-return-ratio", type=float, default=0.30)
+    burst_cap.add_argument("--min-changed-ratio", type=float, default=0.06)
+    burst_cap.add_argument("--max-events", type=int, default=8)
+    burst_cap.add_argument("--include-covered", action="store_true")
+    burst_cap.add_argument("--execute-vlm", action="store_true")
+    burst_cap.add_argument("--allow-remote-vlm", action="store_true")
+    burst_cap.add_argument("--provider-config")
+    burst_cap.add_argument("--max-tokens", type=int, default=1000)
+    burst_cap.add_argument("--no-write", action="store_true")
+
+    vis_rec = sub.add_parser(
+        "run-visual-vlm-recovery",
+        help="Run deduplicated local VLM recovery on document_visual / mixed / empty-OCR frames",
+    )
+    vis_rec.add_argument("bundle_dir")
+    vis_rec.add_argument("--include-routes", default="document_visual,mixed")
+    vis_rec.add_argument("--max-clusters", type=int, default=8)
+    vis_rec.add_argument("--execute-vlm", action="store_true")
+    vis_rec.add_argument("--allow-remote-vlm", action="store_true")
+    vis_rec.add_argument("--provider-config")
+    vis_rec.add_argument("--max-tokens", type=int, default=2000)
+    vis_rec.add_argument("--no-write", action="store_true")
+
+    asr_guard = sub.add_parser(
+        "run-asr-vad-dialect-guard",
+        help="Run independent Silero VAD silence-hallucination suppression and dialect-aware dual-ASR arbitration",
+    )
+    asr_guard.add_argument("bundle_dir")
+    asr_guard.add_argument("--media-path", default="")
+    asr_guard.add_argument("--force-vad", action="store_true")
+    asr_guard.add_argument("--no-write", action="store_true")
+
+    deictic_roi = sub.add_parser(
+        "run-deictic-motion-roi",
+        help="Trigger 1-2fps motion-ROI localization on deictic transcript windows and optionally run local VLM",
+    )
+    deictic_roi.add_argument("bundle_dir")
+    deictic_roi.add_argument("--media-path", default="", help="Optional explicit source video path override")
+    deictic_roi.add_argument("--sample-fps", type=float, default=1.0)
+    deictic_roi.add_argument("--max-raw-frames", type=int, default=75)
+    deictic_roi.add_argument("--max-vlm-frames", type=int, default=8)
+    deictic_roi.add_argument("--max-windows", type=int, default=6)
+    deictic_roi.add_argument("--execute-vlm", action="store_true")
+    deictic_roi.add_argument("--allow-remote-vlm", action="store_true")
+    deictic_roi.add_argument("--provider-config", help="Inline JSON or JSON file with provider/base_url/model/api_key")
+    deictic_roi.add_argument("--max-tokens", type=int, default=1200)
+    deictic_roi.add_argument("--no-write", action="store_true")
 
     temporal = sub.add_parser("run-temporal-visual-analysis", help="Preview, import, or execute multi-frame temporal understanding")
     temporal.add_argument("bundle_dir")

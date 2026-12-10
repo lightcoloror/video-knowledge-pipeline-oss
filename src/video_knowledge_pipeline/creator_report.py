@@ -164,8 +164,11 @@ def build_creator_report(bundle_dir: str | Path, *, title: str = "", brief: dict
         if (secondary.get("status") != "completed"
                 and not any(issue.get("code") in {"asr_difference_pending", "asr_review_stale"}
                             for issue in practical["issues"])):
+            message = ("两路转写已完成，仍有文字差异需要回听。"
+                       if secondary.get("status") == "review-required" else
+                       "双路转写核对尚未完成；部分原话需要回听。")
             practical["issues"].append({"code": "aggregate_asr_review_pending",
-                "message": "双路转写核对尚未完成；当前记录不足以定位到具体字词，不能把未标记处当作全部核实。",
+                "message": message,
                 "evidence_refs": ["dual-asr-review.json"]})
         if reference["status"] == "unavailable":
             practical["issues"].append({"code": "reference_summary_unavailable",
@@ -190,7 +193,7 @@ def _safe(value: Any) -> str:
     return re.sub(r"([\\`*_{}\[\]<>#+!|])", r"\\\1", _text(value)).replace("\r", "")
 
 
-def _safe_summary_markdown(text: str) -> str:
+def _safe_summary_markdown(text: str, *, heading_offset: int = 2) -> str:
     """Retain heading/list structure while escaping untrusted inline content.
 
     Reuse the renderer's HTML-disabled MarkdownIt; never admit source HTML,
@@ -203,7 +206,7 @@ def _safe_summary_markdown(text: str) -> str:
         heading = re.match(r'^(#{1,6})\s+(.+)$', line)
         bullet = re.match(r'^\s*[-*]\s+(.+)$', line)
         if heading:
-            lines.append('#' * min(6,len(heading[1])+2) + ' ' + _safe(heading[2]))
+            lines.append('#' * min(6, len(heading[1]) + heading_offset) + ' ' + _safe(heading[2]))
         elif bullet:
             lines.append('- ' + _safe(bullet[1]))
         else:
@@ -326,6 +329,7 @@ def export_creator_report(bundle_dir: str | Path, *, title: str = "", brief: dic
     write_json(folder / "projection.json", report)
     markdown = render_creator_markdown(report)
     artifacts, failures = [], []
+    reader_checks = []
 
     def record(path: Path, kind: str) -> None:
         artifacts.append({"format": kind, "path": str(path) if output_dir is not None else path.relative_to(root).as_posix(),
@@ -350,6 +354,12 @@ def export_creator_report(bundle_dir: str | Path, *, title: str = "", brief: dic
             elif fmt == "csv":
                 from .shot_breakdown_exports import render_shot_breakdown_csv
                 write_text_atomic(target, render_shot_breakdown_csv(report))
+            elif view == "practical" and fmt in {"md", "pdf"}:
+                from .creator_report_practical_renderer import render_practical_markdown
+                from .reader_download_quality import validate_reader_download
+                download = render_practical_markdown(report, download_format=fmt)
+                export_format(download, target, title=report["title"], pandoc=pandoc, reader_pdf=fmt == "pdf")
+                reader_checks.append(validate_reader_download(target, download))
             else:
                 export_format(markdown, target, title=report["title"], pandoc=pandoc)
             record(target, fmt)
@@ -379,7 +389,8 @@ def export_creator_report(bundle_dir: str | Path, *, title: str = "", brief: dic
                "formats": formats, "artifacts": artifacts, "interactive_html": interactive_html,
                "source_bundle": str(root), "output_dir": str(destination) if output_dir is not None else "",
                "ocr_results_json": str(Path(ocr_results_json).expanduser().resolve()) if ocr_results_json is not None else "",
-               "failures": failures, "generated_at": stamp, "workflow_status": report["workflow_status"],
+               "failures": failures, "reader_checks": reader_checks,
+               "generated_at": stamp, "workflow_status": report["workflow_status"],
                "preview_issues": report["preview_issues"], "operator_boundary": report["operator_boundary"]}
     # Recheck immediately before advancing the pointer; keep failed/stale revisions for diagnosis.
     with bundle_write_lock(destination if output_dir is not None else root, operation="creator_report", timeout_seconds=1.0):
@@ -394,14 +405,17 @@ def export_creator_report(bundle_dir: str | Path, *, title: str = "", brief: dic
         else:
             if current["input_fingerprint"] != report["input_fingerprint"]:
                 receipt["status"] = "stale_during_export"
-        if receipt["status"] != "stale_during_export":
+        publishable = receipt["status"] == "exported_candidate" or (
+            view == "strict" and receipt["status"] == "partial_failed"
+        )
+        if publishable:
             links = [f"# {_safe(report['title'])} · 报告下载", "", "> 候选报告。缺口与质量状态见正文。", ""]
             links += [f"- [{a['format']}]({quote((Path(a['path']).relative_to(destination) if output_dir is not None else Path(a['path']).relative_to(export_root)).as_posix())})" for a in artifacts if a["format"] != "projection"]
             links += ["", f"生成结果：{receipt['status']}。失败格式：" + ", ".join(f["format"] for f in failures)]
             write_text_atomic(destination / "index.html", html_document("\n".join(links), report["title"]))
             receipt["index_sha256"] = sha256_file(destination / "index.html")
         write_json(folder / "receipt.json", receipt)
-        if receipt["status"] != "stale_during_export":
+        if publishable:
             write_json(destination / "latest.json", receipt)
     return receipt
 
