@@ -63,6 +63,32 @@ def test_standalone_routing_and_redlines(monkeypatch) -> None:
     status = vkp_universal_routing_status(host_runtime="antigravity")
     assert set(status["capabilities"]) == {"text", "vision", "asr", "ocr", "embedding"}
     assert status["locked_local_redlines"]["biometric_voiceprint"] == "locked_local"
+    assert status["default_local_policies"]["cloud_override_opt_in"] is True
+
+    bio_override = resolve_standalone_vkp_route(
+        "embedding",
+        host_runtime="headless_online",
+        biometric_data=True,
+        allow_cloud_override=True,
+    )
+    assert bio_override["mode"] == "online_api"
+
+    sens_override = resolve_standalone_vkp_route(
+        "online_ocr",
+        host_runtime="antigravity",
+        privacy_tier="sensitive",
+        allow_cloud_override=True,
+    )
+    assert sens_override["mode"] == "host_agent"
+
+    strict_wins = resolve_standalone_vkp_route(
+        "online_ocr",
+        host_runtime="antigravity",
+        privacy_tier="sensitive",
+        strict_local=True,
+        allow_cloud_override=True,
+    )
+    assert strict_wins["mode"] == "local"
 
 
 def test_mpg_backed_all_five_capabilities_loopback(tmp_path: Path) -> None:

@@ -276,3 +276,12 @@ Documentation for the read-only pacing candidate validation module is located at
 ## Optional trusted-capability tunnel entry sources
 
 See [client/profile/storage path configuration and unverified runtime boundaries](docs/tunnel-entry-source.md). Existing credential/ACL functions are retained; two source syntax checks pass in PowerShell 7.5.2, no actual credential/client/tunnel execution was performed.
+
+## Universal 7-capability routing
+
+See [docs/UNIVERSAL-CAPABILITY-ROUTING.md](docs/UNIVERSAL-CAPABILITY-ROUTING.md).
+Works standalone with host-agent presets and env vars, or optionally with
+[`model-provider-gateway-oss`](https://github.com/lightcoloror/model-provider-gateway-oss)
+(`ec75a103dd595b7e1584c2584a4b3067476bbf8f`). Biometric and sensitive inputs
+default to local and accept explicit `allow_cloud_override=True` opt-in
+(`strict_local=True` always forces local).

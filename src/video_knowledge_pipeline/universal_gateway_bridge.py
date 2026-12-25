@@ -9,7 +9,7 @@ Works in two modes without modifying existing VKP contracts:
 
 Privacy redlines enforced in BOTH modes:
   - Biometric data (e.g. CAM++ voiceprint embeddings) MUST remain local.
-  - `privacy_tier="sensitive"` or `strict_local=True` never routes to cloud or host agent.
+  - `privacy_tier="sensitive"` and `biometric_data=True` default to local; pass `allow_cloud_override=True` (with `strict_local=False`) to opt in to cloud routing. `strict_local=True` always forces local.
   - Secret values are read in memory only and never printed, logged, or serialized.
 """
 
@@ -158,8 +158,9 @@ def _override_mode_for_host(
     host_runtime: str | None,
     strict_local: bool,
     privacy_tier: str,
+    allow_cloud_override: bool = False,
 ) -> tuple[str | None, bool, bool]:
-    if strict_local or privacy_tier == "sensitive":
+    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
         return "local", True, False
     if not host_runtime:
         return None, False, True
@@ -179,10 +180,11 @@ def resolve_standalone_vkp_route(
     strict_local: bool = False,
     privacy_tier: str = "public",
     biometric_data: bool = False,
+    allow_cloud_override: bool = False,
 ) -> dict[str, Any]:
     """Resolve a VKP route without requiring `model-provider-gateway`."""
     capability = normalize_vkp_capability(task_or_capability)
-    if biometric_data:
+    if biometric_data and (strict_local or not allow_cloud_override):
         return {
             "schema": VKP_BRIDGE_SCHEMA,
             "task": str(task_or_capability),
@@ -198,7 +200,7 @@ def resolve_standalone_vkp_route(
             "available_env_providers": [],
             "gateway_decision": None,
         }
-    if strict_local or privacy_tier == "sensitive":
+    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
         return {
             "schema": VKP_BRIDGE_SCHEMA,
             "task": str(task_or_capability),
@@ -280,11 +282,12 @@ def resolve_vkp_capability_route(
     strict_local: bool = False,
     privacy_tier: str = "public",
     biometric_data: bool = False,
+    allow_cloud_override: bool = False,
     secret_store: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve one VKP task/capability via MPG when installed, else standalone."""
     capability = normalize_vkp_capability(task_or_capability)
-    if biometric_data:
+    if biometric_data and (strict_local or not allow_cloud_override):
         return resolve_standalone_vkp_route(
             task_or_capability,
             host_runtime=host_runtime,
@@ -301,6 +304,8 @@ def resolve_vkp_capability_route(
             host_runtime=host_runtime,
             strict_local=strict_local,
             privacy_tier=privacy_tier,
+            biometric_data=biometric_data,
+            allow_cloud_override=allow_cloud_override,
         )
 
     override_mode, eff_strict, host_available = _override_mode_for_host(
@@ -308,6 +313,7 @@ def resolve_vkp_capability_route(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
     )
     resolved_dir = Path(state_dir) if state_dir is not None else None
     r_store = router_mod.CapabilityRoutingStore(resolved_dir)
@@ -321,6 +327,7 @@ def resolve_vkp_capability_route(
         privacy_tier=privacy_tier,
         host_agent_available=host_available,
         strict_local=eff_strict,
+        allow_cloud_override=allow_cloud_override,
         override_mode=override_mode,
     )
     target = decision.get("dispatch_target")
@@ -380,6 +387,7 @@ def prepare_vkp_host_handoff(
     output_dir: str | Path,
     expected_output_schema: dict[str, Any] | None = None,
     privacy_tier: str = "public",
+    allow_cloud_override: bool = False,
     ttl_seconds: int = 3600,
     handoff_id: str | None = None,
     consumer_id: str = "vkp",
@@ -395,6 +403,7 @@ def prepare_vkp_host_handoff(
         output_dir=output_dir,
         expected_output_schema=expected_output_schema,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
         ttl_seconds=ttl_seconds,
         handoff_id=handoff_id,
     )
@@ -431,6 +440,7 @@ def execute_vkp_capability(
     strict_local: bool = False,
     privacy_tier: str = "public",
     biometric_data: bool = False,
+    allow_cloud_override: bool = False,
     authorized: bool = False,
     max_cost_usd: float = 0.0,
     transport: Any | None = None,
@@ -442,7 +452,7 @@ def execute_vkp_capability(
 ) -> dict[str, Any]:
     """Execute one VKP capability via MPG router (`host_agent`, `local`, or `online_api`)."""
     capability = normalize_vkp_capability(task_or_capability)
-    if biometric_data:
+    if biometric_data and (strict_local or not allow_cloud_override):
         return {
             "schema": VKP_BRIDGE_SCHEMA,
             "ok": True,
@@ -463,6 +473,7 @@ def execute_vkp_capability(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
     )
     resolved_dir = Path(state_dir) if state_dir is not None else None
     r_store = router_mod.CapabilityRoutingStore(resolved_dir)
@@ -486,6 +497,7 @@ def execute_vkp_capability(
         privacy_tier=privacy_tier,
         host_agent_available=host_available,
         strict_local=eff_strict,
+        allow_cloud_override=allow_cloud_override,
         override_mode=override_mode,
         authorized=authorized,
         max_cost_usd=float(max_cost_usd) if max_cost_usd and max_cost_usd > 0 else 0.0,
@@ -520,6 +532,12 @@ def vkp_universal_routing_status(
                 "biometric_voiceprint": "locked_local",
                 "layer0_probe": "locked_local",
             },
+            "default_local_policies": {
+                "biometric_voiceprint": "default_local",
+                "layer0_probe": "default_local",
+                "sensitive_privacy_tier": "default_local",
+                "cloud_override_opt_in": True,
+            },
         }
 
     resolved_dir = Path(state_dir) if state_dir is not None else None
@@ -541,6 +559,12 @@ def vkp_universal_routing_status(
         "locked_local_redlines": {
             "biometric_voiceprint": "locked_local",
             "layer0_probe": "locked_local",
+        },
+        "default_local_policies": {
+            "biometric_voiceprint": "default_local",
+            "layer0_probe": "default_local",
+            "sensitive_privacy_tier": "default_local",
+            "cloud_override_opt_in": True,
         },
     }
 
