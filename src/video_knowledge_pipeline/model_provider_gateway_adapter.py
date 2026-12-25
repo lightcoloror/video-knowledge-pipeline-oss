@@ -204,3 +204,11 @@ def vkp_execution_request_to_shared(
             "shared execution request did not preserve the VKP Broker receipt hash"
         )
     return request
+
+
+# Additive universal 7-capability routing helpers (v2 contract above untouched).
+from .universal_gateway_bridge import (  # noqa: E402,F401
+    execute_vkp_capability,
+    resolve_vkp_capability_route,
+    vkp_universal_routing_status,
+)

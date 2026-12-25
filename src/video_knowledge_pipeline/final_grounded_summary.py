@@ -1195,3 +1195,24 @@ def run_final_grounded_summary(
         write_json(manifest_path, manifest)
 
     return report
+
+
+def resolve_grounded_summary_route(
+    *,
+    state_dir: str | Path | None = None,
+    host_runtime: str | None = None,
+    strict_local: bool = False,
+    privacy_tier: str = "public",
+    secret_store: Any | None = None,
+) -> dict[str, Any]:
+    """Resolve the active route (`host_agent`, `online_api`, or `local`) for grounded summaries."""
+    from .universal_gateway_bridge import resolve_vkp_capability_route
+
+    return resolve_vkp_capability_route(
+        "grounded_summary",
+        state_dir=state_dir,
+        host_runtime=host_runtime,
+        strict_local=strict_local,
+        privacy_tier=privacy_tier,
+        secret_store=secret_store,
+    )

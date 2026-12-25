@@ -459,3 +459,77 @@ def _provider_config_arg(value: str) -> dict[str, Any] | None:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def run_universal_ocr_route(
+    bundle_dir: str | Path,
+    *,
+    state_dir: str | Path | None = None,
+    host_runtime: str | None = None,
+    strict_local: bool = False,
+    privacy_tier: str = "public",
+    authorized: bool = False,
+    max_cost_usd: float = 0.0,
+    transport: Any | None = None,
+    output_dir: str | Path | None = None,
+    secret_store: Any | None = None,
+    ledger_path: str | Path | None = None,
+    indexes: list[int] | None = None,
+    limit: int = 8,
+    timeout_seconds: int = 120,
+    execute_local: bool = False,
+) -> dict[str, Any]:
+    """Route OCR through the universal router (`host_agent`, `online_api`, or `local`)."""
+    from .universal_gateway_bridge import execute_vkp_capability, resolve_vkp_capability_route
+
+    root = Path(bundle_dir).expanduser().resolve()
+    route = resolve_vkp_capability_route(
+        "online_ocr",
+        state_dir=state_dir,
+        host_runtime=host_runtime,
+        strict_local=strict_local,
+        privacy_tier=privacy_tier,
+        secret_store=secret_store,
+    )
+    if route["dispatch_target"] == "local":
+        local_result = run_ocr_route(
+            root,
+            backend="local",
+            execute_local=execute_local,
+            indexes=indexes,
+            limit=limit,
+            timeout_seconds=timeout_seconds,
+        )
+        return {
+            **local_result,
+            "route_resolution": route,
+            "dispatch_target": "local",
+            "exit_code": 0,
+        }
+
+    preview = run_visual_structure_plan(
+        root,
+        execute_ebook_pipeline=False,
+        indexes=indexes,
+        limit=limit or None,
+        timeout_seconds=timeout_seconds,
+    )
+    candidates = [row for row in preview.get("items") or [] if isinstance(row, dict)]
+    image_paths = _candidate_image_paths(candidates)
+    instructions = _online_instructions(candidates)
+    out_dir = Path(output_dir) if output_dir is not None else (root / "runs" / "universal-ocr")
+    return execute_vkp_capability(
+        "online_ocr",
+        prompt_text=instructions,
+        artifact_paths=image_paths,
+        output_dir=out_dir,
+        state_dir=state_dir,
+        host_runtime=host_runtime,
+        strict_local=strict_local,
+        privacy_tier=privacy_tier,
+        authorized=authorized,
+        max_cost_usd=max_cost_usd,
+        transport=transport,
+        ledger_path=ledger_path,
+        secret_store=secret_store,
+    )
