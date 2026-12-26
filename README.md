@@ -34,6 +34,9 @@ and deployment tests beyond the focused portable regression command above.
 See [AGENT_DISCOVERY.md](AGENT_DISCOVERY.md), [LICENSE](LICENSE),
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [LICENSES](LICENSES).
 
+For workflows that require no local model weights, see the
+[zero-local-model capability guide](docs/ZERO-LOCAL-MODEL-CAPABILITIES.md).
+
 ## Public portable contract metadata
 
 Version 0.1.1 replaces the old private bundle locator with the public

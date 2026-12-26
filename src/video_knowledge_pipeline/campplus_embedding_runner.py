@@ -12,10 +12,52 @@ from .storage import read_json, write_json
 
 SCHEMA = "video_knowledge_pipeline.campplus_embedding_batch_private.v1"
 UPSTREAM_COMMIT = "16cd165ac3946cc8c08bf845331f91fefec8e1a9"
+COMPONENT = "campplus_speaker_embedding"
+
+
+def campplus_skip(reason: str) -> dict[str, str]:
+    return {"status": "skipped", "component": COMPONENT, "reason": reason}
+
+
+def load_campplus_runtime(device: str) -> tuple[Path, Path, Any]:
+    resolved = Path(_resolve_local_model("cam++")).expanduser()
+    if not resolved.is_dir():
+        raise CampplusUnavailable(
+            "model_missing",
+            "local CAM++ model is not ready; implicit download is forbidden",
+        )
+    weights = resolved / "campplus_cn_common.bin"
+    config = resolved / "config.yaml"
+    if not weights.is_file() or not config.is_file():
+        raise CampplusUnavailable(
+            "model_incomplete", "local CAM++ model cache is incomplete"
+        )
+    try:
+        import torch  # type: ignore
+        from funasr import AutoModel  # type: ignore
+    except Exception as exc:  # isolated optional runtime
+        raise CampplusUnavailable(
+            "runtime_unavailable", f"FunASR CAM++ runtime unavailable: {exc}"
+        ) from exc
+    if device != "cuda" or not bool(torch.cuda.is_available()):
+        raise CampplusUnavailable(
+            "cuda_unavailable", "CUDA is required for CAM++ speaker-center extraction"
+        )
+    return resolved, weights, AutoModel
+
+
+class CampplusUnavailable(RuntimeError):
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def extract_campplus_embeddings(
-    clips: list[Path], device: str
+    clips: list[Path],
+    device: str,
+    *,
+    optional_local_fallback: bool = False,
+    check_only: bool = False,
 ) -> tuple[list[list[float]], dict[str, Any]]:
     """Directly call the pinned FunASR CAM++ model in the ASR environment.
 
@@ -29,22 +71,16 @@ def extract_campplus_embeddings(
     fallback, identity assignment, transcript mutation, or provider call.
     """
 
-    resolved = Path(_resolve_local_model("cam++")).expanduser()
-    if not resolved.is_dir():
-        raise RuntimeError(
-            "local CAM++ model is not ready; implicit download is forbidden"
-        )
-    weights = resolved / "campplus_cn_common.bin"
-    config = resolved / "config.yaml"
-    if not weights.is_file() or not config.is_file():
-        raise RuntimeError("local CAM++ model cache is incomplete")
+    if optional_local_fallback and device != "cuda":
+        return [], campplus_skip("cuda_unavailable")
     try:
-        import torch  # type: ignore
-        from funasr import AutoModel  # type: ignore
-    except Exception as exc:  # pragma: no cover - isolated optional runtime.
-        raise RuntimeError(f"FunASR CAM++ runtime unavailable: {exc}") from exc
-    if device != "cuda" or not bool(torch.cuda.is_available()):
-        raise RuntimeError("CUDA is required for CAM++ speaker-center extraction")
+        resolved, weights, AutoModel = load_campplus_runtime(device)
+    except CampplusUnavailable as exc:
+        if not optional_local_fallback:
+            raise
+        return [], campplus_skip(exc.reason)
+    if check_only:
+        return [], {}
     model = AutoModel(model=str(resolved.resolve()), device="cuda", disable_update=True)
     vectors: list[list[float]] = []
     for clip in clips:
@@ -89,11 +125,24 @@ def main(argv: list[str] | None = None) -> int:
     clips = [
         Path(str(value)).expanduser().resolve() for value in request.get("clips") or []
     ]
-    if not clips or any(not path.is_file() for path in clips):
+    check_only = request.get("check_only") is True
+    if not check_only and (not clips or any(not path.is_file() for path in clips)):
         raise ValueError("CAM++ embedding request contains missing clips")
     vectors, model = extract_campplus_embeddings(
-        clips, str(request.get("device") or "")
+        clips,
+        str(request.get("device") or ""),
+        optional_local_fallback=request.get("optional_local_fallback") is True,
+        check_only=check_only,
     )
+    output_path = Path(args.output).expanduser().resolve()
+    if model.get("status") == "skipped":
+        write_json(output_path, {"schema": SCHEMA, **model})
+        print(json.dumps(model))
+        return 0
+    if check_only:
+        write_json(output_path, {"schema": SCHEMA, "status": "ready"})
+        print(json.dumps({"status": "ready"}))
+        return 0
     output = {
         "schema": SCHEMA,
         "status": "completed",
@@ -103,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         "model": model,
         "vectors": vectors,
     }
-    write_json(Path(args.output).expanduser().resolve(), output)
+    write_json(output_path, output)
     print(json.dumps({"status": "completed", "embedding_count": len(vectors)}))
     return 0
 

@@ -1155,6 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
             max_evidence_seconds=args.max_evidence_seconds,
             execute=args.execute,
             write=not args.no_write,
+            optional_local_fallback=args.optional_local_fallback,
         )
     elif args.command == "speaker-shared-session-align":
         result = build_shared_session_speaker_alignment(
@@ -3812,6 +3813,11 @@ def build_parser() -> argparse.ArgumentParser:
     speaker_centers.add_argument("--device", choices=("cuda",), default="cuda")
     speaker_centers.add_argument("--max-evidence-seconds", type=float, default=30.0)
     speaker_centers.add_argument("--execute", action="store_true")
+    speaker_centers.add_argument(
+        "--optional-local-fallback",
+        action="store_true",
+        help="Skip CAM++ if its local model, runtime, or CUDA is unavailable",
+    )
     speaker_centers.add_argument("--no-write", action="store_true")
 
     shared_session = sub.add_parser(

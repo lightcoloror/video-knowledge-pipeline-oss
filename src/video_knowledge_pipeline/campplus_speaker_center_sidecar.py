@@ -5,8 +5,11 @@ import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+from .campplus_embedding_runner import COMPONENT, SCHEMA as EMBEDDING_SCHEMA
+from .campplus_embedding_runner import campplus_skip, extract_campplus_embeddings
 from .canonical_json import canonical_json_sha256
 from .file_hash import sha256_file
 from .media_tools import local_tool_subprocess_env, resolve_media_tool
@@ -39,6 +42,7 @@ def build_campplus_speaker_center_sidecar(
     max_evidence_seconds: float = 30.0,
     execute: bool = False,
     write: bool = True,
+    optional_local_fallback: bool = False,
     clip_builder: Callable[[Path, Path, list[dict[str, Any]]], dict[str, Any]]
     | None = None,
     embedding_extractor: Callable[
@@ -70,6 +74,8 @@ def build_campplus_speaker_center_sidecar(
     if not media.is_file():
         raise FileNotFoundError(f"media not found: {media}")
     if str(device or "").strip().lower() != "cuda":
+        if execute and optional_local_fallback:
+            return campplus_skip("cuda_unavailable")
         raise ValueError("CAM++ speaker-center sidecar requires explicit CUDA")
     if max_evidence_seconds <= 0:
         raise ValueError("max_evidence_seconds must be positive")
@@ -168,6 +174,13 @@ def build_campplus_speaker_center_sidecar(
             write_json(public_path, plan)
         return plan
 
+    if optional_local_fallback and embedding_extractor is None:
+        _, readiness = _extract_campplus_embeddings(
+            [], "cuda", optional_local_fallback=True, check_only=True
+        )
+        if readiness.get("status") == "skipped":
+            return readiness
+
     root.mkdir(parents=True, exist_ok=True)
     snippets_dir.mkdir(parents=True, exist_ok=True)
     make_clip = clip_builder or _build_ffmpeg_evidence_clip
@@ -205,8 +218,14 @@ def build_campplus_speaker_center_sidecar(
                 }
             )
 
-    extract = embedding_extractor or _extract_campplus_embeddings
-    vectors, model_evidence = extract(clip_paths, "cuda")
+    if embedding_extractor is None:
+        vectors, model_evidence = _extract_campplus_embeddings(
+            clip_paths, "cuda", optional_local_fallback=optional_local_fallback
+        )
+    else:
+        vectors, model_evidence = embedding_extractor(clip_paths, "cuda")
+    if optional_local_fallback and model_evidence.get("status") == "skipped":
+        return model_evidence
     if len(vectors) != len(sample_evidence):
         raise RuntimeError("CAM++ embedding count does not match speaker sample count")
     normalised_samples = [_normalise_vector(vector) for vector in vectors]
@@ -443,20 +462,39 @@ def _build_ffmpeg_evidence_clip(
 
 
 def _extract_campplus_embeddings(
-    clips: list[Path], device: str
+    clips: list[Path],
+    device: str,
+    *,
+    optional_local_fallback: bool = False,
+    check_only: bool = False,
 ) -> tuple[list[list[float]], dict[str, Any]]:
     try:
         import funasr  # type: ignore  # noqa: F401
         import torch  # type: ignore  # noqa: F401
-    except ModuleNotFoundError:
-        return _extract_campplus_embeddings_isolated(clips, device)
-    from .campplus_embedding_runner import extract_campplus_embeddings
+    except Exception as exc:
+        if not optional_local_fallback and not isinstance(exc, ModuleNotFoundError):
+            raise
+        return _extract_campplus_embeddings_isolated(
+            clips,
+            device,
+            optional_local_fallback=optional_local_fallback,
+            check_only=check_only,
+        )
 
-    return extract_campplus_embeddings(clips, device)
+    return extract_campplus_embeddings(
+        clips,
+        device,
+        optional_local_fallback=optional_local_fallback,
+        check_only=check_only,
+    )
 
 
 def _extract_campplus_embeddings_isolated(
-    clips: list[Path], device: str
+    clips: list[Path],
+    device: str,
+    *,
+    optional_local_fallback: bool = False,
+    check_only: bool = False,
 ) -> tuple[list[list[float]], dict[str, Any]]:
     root = Path(__file__).resolve().parents[2]
     configured = str(os.environ.get("LECTURE_ASR_PYTHON") or "").strip()
@@ -466,16 +504,51 @@ def _extract_campplus_embeddings_isolated(
         else root / ".conda-lecture-asr" / "python.exe"
     )
     if not python.is_file():
+        if optional_local_fallback:
+            return [], campplus_skip("runtime_unavailable")
         raise RuntimeError("isolated FunASR Python is not ready")
-    private_root = clips[0].parent.parent
+    if check_only:
+        with TemporaryDirectory(prefix="vkp-campplus-check-") as temp_dir:
+            return _run_isolated_embedding_request(
+                python,
+                root,
+                Path(temp_dir),
+                clips,
+                device,
+                optional_local_fallback=optional_local_fallback,
+                check_only=True,
+            )
+    return _run_isolated_embedding_request(
+        python,
+        root,
+        clips[0].parent.parent,
+        clips,
+        device,
+        optional_local_fallback=optional_local_fallback,
+        check_only=False,
+    )
+
+
+def _run_isolated_embedding_request(
+    python: Path,
+    root: Path,
+    private_root: Path,
+    clips: list[Path],
+    device: str,
+    *,
+    optional_local_fallback: bool,
+    check_only: bool,
+) -> tuple[list[list[float]], dict[str, Any]]:
     request_path = private_root / "campplus-embedding-request.private.json"
     output_path = private_root / "campplus-embedding-result.private.json"
     write_json(
         request_path,
         {
-            "schema": "video_knowledge_pipeline.campplus_embedding_batch_private.v1",
+            "schema": EMBEDDING_SCHEMA,
             "device": device,
             "clips": [str(path) for path in clips],
+            "optional_local_fallback": optional_local_fallback,
+            "check_only": check_only,
         },
     )
     env = local_tool_subprocess_env()
@@ -506,7 +579,18 @@ def _extract_campplus_embeddings_isolated(
             + (completed.stderr or completed.stdout or "no output")[-2000:]
         )
     payload = read_json(output_path)
-    if not isinstance(payload, dict) or payload.get("status") != "completed":
+    if not isinstance(payload, dict) or payload.get("schema") != EMBEDDING_SCHEMA:
+        raise RuntimeError("isolated CAM++ embedding result is invalid")
+    if (
+        optional_local_fallback
+        and payload.get("status") == "skipped"
+        and payload.get("component") == COMPONENT
+        and isinstance(payload.get("reason"), str)
+    ):
+        return [], campplus_skip(payload["reason"])
+    if check_only and payload.get("status") == "ready":
+        return [], {}
+    if check_only or payload.get("status") != "completed":
         raise RuntimeError("isolated CAM++ embedding result is invalid")
     vectors = [_normalise_vector(value) for value in payload.get("vectors") or []]
     return vectors, dict(payload.get("model") or {})
