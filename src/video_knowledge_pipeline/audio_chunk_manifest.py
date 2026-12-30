@@ -9,6 +9,7 @@ from typing import Any, Iterable, Mapping
 from .canonical_json import canonical_json_sha256
 from .file_hash import sha256_file
 from .media_tools import local_tool_subprocess_env, resolve_media_tool
+from .storage import replace_file_with_retry, temporary_sibling
 
 
 SCHEMA = "video_knowledge_pipeline.audio_chunk_manifest.v1"
@@ -89,28 +90,28 @@ def extract_audio_chunk_window(
         "1",
         "-ar",
         "16000",
-        str(chunk_path),
+        "-f",
+        "wav",
     ]
-    completed = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=max(1, int(timeout_seconds)),
-        check=False,
-        env=local_tool_subprocess_env(),
-    )
-    if (
-        completed.returncode != 0
-        or not chunk_path.is_file()
-        or chunk_path.stat().st_size == 0
-    ):
-        raise RuntimeError(
-            "audio_chunk_window_extraction_failed: "
-            f"chunk_index={chunk_index}; returncode={completed.returncode}; "
-            f"stderr={completed.stderr[-500:]}"
+    with temporary_sibling(chunk_path) as pending:
+        command.append(str(pending))
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(1, int(timeout_seconds)),
+            check=False,
+            env=local_tool_subprocess_env(),
         )
+        if completed.returncode != 0 or not pending.is_file() or pending.stat().st_size == 0:
+            raise RuntimeError(
+                "audio_chunk_window_extraction_failed: "
+                f"chunk_index={chunk_index}; returncode={completed.returncode}; "
+                f"stderr={completed.stderr[-500:]}"
+            )
+        replace_file_with_retry(pending, chunk_path)
     return {
         "index": chunk_index,
         "path": str(chunk_path),

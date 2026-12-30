@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -47,9 +48,8 @@ def test_video_knowledge_wrapper_routes_all_full_cli_commands_through_project_py
 
     assert '$venvPython = Join-Path $root ".venv\\Scripts\\python.exe"' in wrapper
     assert "python -m video_knowledge_pipeline.cli @args" not in wrapper
-    assert wrapper.count(
-        "& $pythonCommand -m video_knowledge_pipeline.cli @args"
-    ) >= 2
+    assert "& $PythonExe -m video_knowledge_pipeline.cli @CliArgs" in wrapper
+    assert wrapper.count("Invoke-VkpCliWithGate -PythonExe $pythonCommand -CliArgs $args") >= 2
     assert (
         "& $pythonCommand -m video_knowledge_pipeline.model_destination_allowlist"
         in wrapper
@@ -120,3 +120,39 @@ def test_video_knowledge_wrapper_loads_prepare_command_from_project_venv() -> No
     assert completed.returncode == 0, completed.stderr
     assert "usage: video-knowledge prepare-local-video-run" in completed.stdout
     assert "ModuleNotFoundError" not in completed.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows launcher")
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_managed_root_help_is_parsed_by_gate_and_forwarded(tmp_path: Path, flag: str) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    wrapper = scripts / "video-knowledge.ps1"
+    shutil.copyfile(repo / "scripts" / wrapper.name, wrapper)
+    config = wrapper.parents[1] / ".local/vision.env"
+    config.parent.mkdir()
+    config.write_text("LECTURE_SYNTHETIC_SENTINEL=should-not-load\n", encoding="utf-8")
+    env = dict(os.environ)
+    for key in ("VKP_WORKSPACE_ROOT", "LOCAL_TOOLS_WORKSPACE_ROOT", "SELF_MEDIA_HEAVY_GATE_ACTIVE",
+                "LECTURE_SYNTHETIC_SENTINEL"):
+        env.pop(key, None)
+    gate = scripts / "heavy_media_gate.py"
+    env["VKP_HEAVY_MEDIA_GATE_SCRIPT"] = str(gate)
+    gate.write_text(
+        "import argparse, json, os, sys\n"
+        "assert 'LECTURE_SYNTHETIC_SENTINEL' not in os.environ\n"
+        "parser = argparse.ArgumentParser()\n"
+        "run = parser.add_subparsers(required=True).add_parser('run')\n"
+        "run.add_argument('--tool', choices=['vkp'], required=True)\n"
+        "run.add_argument('--subcommand', required=True)\n"
+        "run.add_argument('command', nargs=argparse.REMAINDER)\n"
+        "a = parser.parse_args()\n"
+        "print(json.dumps([a.subcommand, a.command]))\n"
+        "sys.exit(16)\n", encoding="utf-8")
+    command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper), flag]
+    result = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, timeout=30)
+    assert result.returncode == 16, result.stderr
+    subcommand, forwarded = json.loads(result.stdout)
+    assert subcommand == flag
+    assert forwarded == ["--", "python", "-m", "video_knowledge_pipeline.cli", flag]

@@ -82,6 +82,30 @@ def _valid_summary_md(*, mention_mute: bool = False) -> str:
     )
 
 
+def test_interrupted_promotion_retries_without_overwrite_permission(tmp_path, monkeypatch):
+    import pytest
+    from video_knowledge_pipeline import final_grounded_summary as summary
+
+    bundle = _make_sample_bundle(tmp_path)
+    handoff = prepare_grounded_summary_handoff(bundle, write=True)
+    args = dict(markdown_text=_valid_summary_md(), handoff_id=handoff["handoff_id"], write=True)
+    original = summary.write_json
+
+    def interrupted(path, data):
+        if path == bundle / "manifest.json":
+            raise OSError("interrupted publication")
+        original(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(summary, "write_json", interrupted)
+        with pytest.raises(OSError, match="interrupted publication"):
+            submit_grounded_summary(bundle, **args)
+    assert submit_grounded_summary(bundle, **args)["status"] == "completed"
+    assert json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))[
+        "final_grounded_summary_status"] == "completed"
+    assert submit_grounded_summary(bundle, **args)["status"] == "blocked_duplicate_formal_summary"
+
+
 def test_prepare_grounded_summary_handoff_writes_packet_and_state(tmp_path: Path) -> None:
     bundle = _make_sample_bundle(tmp_path)
     res1 = prepare_grounded_summary_handoff(bundle, write=True)

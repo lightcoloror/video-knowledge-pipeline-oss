@@ -1037,7 +1037,6 @@ def submit_grounded_summary(
     if write:
         multitrack = build_multitrack_accessible_timeline(root, packet, write=True)
         report["multitrack_accessible_timeline"] = multitrack
-        write_json(existing_json_path, report)
         header = _render_summary_markdown_header(
             packet,
             model_label=f"`host_agent`（`{clean_agent}` / `{clean_model}`）",
@@ -1076,6 +1075,8 @@ def submit_grounded_summary(
         manifest["multitrack_accessible_json"] = "exports/multitrack-accessible-timeline.json"
         manifest["multitrack_accessible_vtt"] = "exports/multitrack-accessible-timeline.vtt"
         write_json(manifest_path, manifest)
+        # The duplicate-promotion guard reads this marker. Publish it last.
+        write_json(existing_json_path, report)
 
     return report
 

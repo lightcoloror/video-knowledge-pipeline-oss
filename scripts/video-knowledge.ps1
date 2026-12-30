@@ -11,13 +11,17 @@ function Invoke-VkpCliWithGate {
     if ($gatePy -and $env:SELF_MEDIA_HEAVY_GATE_ACTIVE -ne "1" -and (Test-Path -LiteralPath $gatePy -PathType Leaf)) {
         $subcmd = if ($CliArgs.Count -gt 0) { [string]$CliArgs[0] } else { "" }
         $gateArgs = @("-B", $gatePy, "run", "--tool", "vkp")
-        if ($subcmd) { $gateArgs += @("--subcommand", $subcmd) }
+        if ($subcmd -in @("-h", "--help")) {
+            $gateArgs += "--subcommand=$subcmd"
+        } elseif ($subcmd) {
+            $gateArgs += @("--subcommand", $subcmd)
+        }
         $gateArgs += @("--", $PythonExe, "-m", "video_knowledge_pipeline.cli")
         $gateArgs += $CliArgs
-        & python @gateArgs
+        & python @gateArgs | Out-Host
         return $LASTEXITCODE
     }
-    & $PythonExe -m video_knowledge_pipeline.cli @CliArgs
+    & $PythonExe -m video_knowledge_pipeline.cli @CliArgs | Out-Host
     return $LASTEXITCODE
 }
 
@@ -42,6 +46,16 @@ $pythonCommand = if (Test-Path -LiteralPath $venvPython -PathType Leaf) {
     $venvPython
 } else {
     "python"
+}
+
+$helpOnly = ($args.Count -eq 1 -and $args[0] -in @("-h", "--help")) -or
+    ($args.Count -eq 2 -and $args[1] -in @("-h", "--help") -and -not $args[0].StartsWith("-"))
+if ($helpOnly) {
+    $env:PYTHONPATH = Join-Path $root "src"
+    $env:PYTHONIOENCODING = "utf-8"
+    $env:PYTHONDONTWRITEBYTECODE = "1"
+    $exitCode = Invoke-VkpCliWithGate -PythonExe $pythonCommand -CliArgs $args
+    exit $exitCode
 }
 
 # Hash-bound result recovery is metadata-only and needs no Provider environment.
