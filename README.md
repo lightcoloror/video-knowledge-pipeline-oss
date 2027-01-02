@@ -1,9 +1,43 @@
 # Video Knowledge Pipeline
 
-Local-first video transcription, timestamped evidence, material manifests and
-review tooling. The public source edition retains AGPL-3.0-only and the
-component notices. It includes code and synthetic tests. Model weights,
-third-party runtimes, private captures and machine configuration are excluded.
+[English](README.md) · [中文](README.zh-CN.md) · [More Open-Source Tools](https://tuyujia.com.cn/acan/tools.html#repos)
+
+Local-first video transcription, timestamped evidence locator, subtitle-coverage
+auditor, and crash-safe slice recovery pipeline. The public source edition
+retains AGPL-3.0-only and the component notices. It includes code and synthetic
+tests. Model weights, third-party runtimes, private captures and machine
+configuration are excluded.
+
+## 30-Second Problem
+
+For long interviews, courses, or talking-head recordings, ordinary "one-click transcription" tools fail in three critical ways:
+
+1. **Text detached from evidence**: summaries drop crucial qualifiers without millisecond timestamps or frame manifests to jump back to the exact original context.
+2. **Silent subtitle loss**: damaged timestamps or bad word-level splits cause converters to quietly swallow half a sentence without failing.
+3. **Corrupt artifacts after crashes**: when slicing or transcription exits mid-run, half-written files masquerade as finished outputs and corrupt subsequent resumes.
+
+`video-knowledge-pipeline` unifies **source hash manifests, timestamped evidence bundles, hard subtitle-coverage checks (errors out rather than silently dropping speech when no valid sentence fallback exists), and lock-takeover / atomic slice recovery** across 32 declared CLI entrypoints.
+
+```mermaid
+flowchart LR
+    A["Authorized Local Video / Synthetic Fixture"] --> B["Material Fingerprints & Lock Takeover (atomic temp files + lease check)"]
+    B --> C["Transcript & Frame/Timeline Extraction (zero-local-weight route or local ASR/OCR)"]
+    C --> D["Subtitle Coverage & Drop Guard (video-knowledge-subtitle-guard)"]
+    D --> E["Timestamped Evidence Bundle & Review Handoff (video-knowledge-portable / MCP)"]
+```
+
+## 1-Line Quickstart
+
+> Requires `Python 3.11+`. Installs locally and runs portable doctor, synthetic evidence-bundle smoke generation, and validation with zero media files or model weights:
+
+```sh
+git clone https://github.com/lightcoloror/video-knowledge-pipeline-oss.git && cd video-knowledge-pipeline-oss && python -m pip install . && video-knowledge-portable --project-root . doctor && video-knowledge-portable --project-root . smoke --output-dir .local/synthetic-smoke && video-knowledge-portable --project-root . validate-smoke --run-root .local/synthetic-smoke
+```
+
+## Scope & Fit
+
+- **Good fit**: scripts/editorial review needing millisecond jump-back into source video context, deterministic subtitle-coverage verification, changed-window ASR rerun decisions (`video-knowledge-context decide-asr`), and crash-safe recovery (`HEAD@0d2e336d`: 43 passed / 1 skipped lock takeover, hard-kill, atomic slice, and last-write summary marker regression in the 2026-12-30 receipt).
+- **Not a fit**: does not bundle model weights, FFmpeg, or API credentials. Synthetic smoke checks prove contract structure and path safety only—never real ASR accuracy, speaker identity, or human editorial sign-off.
 
 ## Install and run the synthetic contract
 
@@ -43,7 +77,7 @@ Version 0.1.1 replaces the old private bundle locator with the public
 `codex-local-governance-oss` v0.1.1 distribution. The exact root bundle digest
 is pinned in `portable-contract.lock.json`. Supply its local
 `contracts/portable/v1/portable-contract-bundle.v1.json` to the existing
-`doctor --contract-bundle <file> --require-contract-bundle` command.
+`doctor --contract-bundle ../codex-local-governance-oss/contracts/portable/v1/portable-contract-bundle.v1.json --require-contract-bundle` command.
 No download or execution is performed by this reference. Bundle verification
 checks the root metadata bytes and required IDs; it does not establish native
 runtime interoperability, evidence truth, author approval or publication.
